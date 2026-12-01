@@ -9,6 +9,10 @@ import { loadDocumentReferences, type ApplicantType } from '../../lib/kycDocumen
 import { recordAuditEvent } from '../../lib/audit.js';
 import { automatedPayoutsEnabled, getIsleDashPricing, getPayoutTiming, setIsleDashPricing, setPayoutTiming } from '../../lib/platformSettings.js';
 import { pricingToJson } from '../../lib/isleDashPricing.js';
+import { loadZones, setZones, zonesSchema, zonesToJson } from '../../lib/isleDashZones.js';
+import { loadVehicleLimits, setVehicleLimits, vehicleLimitsSchema, vehicleLimitsToJson } from '../../lib/vehicleCapacity.js';
+import { adminReportCsv, adminReportQuerySchema, adminShippingReport, sendCsv } from '../../lib/shippingReports.js';
+import { env } from '../../env.js';
 import { approvePayout, checkWiPayPayout, settlePayout, submitPayoutToWiPay, withdrawPlatformBalance } from '../ledger/ledger.service.js';
 import { missingForAutomaticPayout, revealForPayout } from '../../lib/payoutAccounts.js';
 import { registerPayRoutes, FINANCIAL_AUDIT_FILTER } from './pay.routes.js';
@@ -509,17 +513,30 @@ const money = z.number().min(0).max(100_000);
 const isleDashPricingSchema = z
   .object({
     baseFeeJmd: money,
-    includedMiles: z.number().min(0).max(500),
-    perMileJmd: money,
+    includedKm: z.number().min(0).max(800),
+    perKmJmd: money,
     minFeeJmd: money,
     maxFeeJmd: money.nullable(),
-    maxMiles: z.number().positive().max(500).nullable(),
+    maxKm: z.number().positive().max(800).nullable(),
     extraItemPercent: z.number().int().min(0).max(100),
     fallbackFeeJmd: money,
     roadAdjustPercent: z.number().int().min(0).max(200),
     includedWeightLb: z.number().min(0).max(10_000),
     perPoundJmd: money,
     maxWeightLb: z.number().positive().max(10_000).nullable(),
+    volumetricEnabled: z.boolean(),
+    volumetricDivisor: z.number().min(1).max(10_000),
+    driverSharePercent: z.number().int().min(0).max(100),
+    fragileSurchargeJmd: money,
+    refrigerationSurchargeJmd: money,
+    oversizedSurchargeJmd: money,
+    oversizedSideIn: z.number().positive().max(1_000).nullable(),
+    heavySurchargeJmd: money,
+    heavyPackageLb: z.number().positive().max(10_000).nullable(),
+    ruralSurchargeJmd: money,
+    fuelSurchargePercent: z.number().min(0).max(100),
+    expressEnabled: z.boolean(),
+    expressSurchargeJmd: money,
   })
   .partial()
   .strict();
@@ -542,11 +559,17 @@ adminRouter.put('/settings/isledash', async (req, res, next) => {
       const input = fullPricingSchema.parse({
         ...before,
         baseFeeJmd: Number(before.baseFeeJmd),
-        perMileJmd: Number(before.perMileJmd),
+        perKmJmd: Number(before.perKmJmd),
         minFeeJmd: Number(before.minFeeJmd),
         maxFeeJmd: before.maxFeeJmd === null ? null : Number(before.maxFeeJmd),
         fallbackFeeJmd: Number(before.fallbackFeeJmd),
         perPoundJmd: Number(before.perPoundJmd),
+        fragileSurchargeJmd: Number(before.fragileSurchargeJmd),
+        refrigerationSurchargeJmd: Number(before.refrigerationSurchargeJmd),
+        oversizedSurchargeJmd: Number(before.oversizedSurchargeJmd),
+        heavySurchargeJmd: Number(before.heavySurchargeJmd),
+        ruralSurchargeJmd: Number(before.ruralSurchargeJmd),
+        expressSurchargeJmd: Number(before.expressSurchargeJmd),
         ...changes,
       });
       await setIsleDashPricing(input, req.user!.sub, tx);
@@ -559,6 +582,81 @@ adminRouter.put('/settings/isledash', async (req, res, next) => {
           targetId: 'default',
           metadata: { before, after },
         },
+        tx,
+      );
+      return after;
+    });
+    res.json(saved);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// What each kind of vehicle can carry for IsleDash, unless its driver says
+// less (lib/vehicleCapacity.ts). PUT sets the types given; others keep theirs.
+// Audited with before and after.
+adminRouter.get('/settings/isledash/vehicles', async (_req, res, next) => {
+  try {
+    res.json(vehicleLimitsToJson(await loadVehicleLimits()));
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.put('/settings/isledash/vehicles', async (req, res, next) => {
+  try {
+    const rows = vehicleLimitsSchema.parse(req.body);
+    const saved = await prisma.$transaction(async (tx) => {
+      const before = vehicleLimitsToJson(await loadVehicleLimits(tx));
+      await setVehicleLimits(rows, tx);
+      const after = vehicleLimitsToJson(await loadVehicleLimits(tx));
+      await recordAuditEvent(req, { action: 'settings.vehicle_limits_changed', targetType: 'platform_settings', targetId: 'default', metadata: { before, after } }, tx);
+      return after;
+    });
+    res.json(saved);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// The shipping report (lib/shippingReports.ts): totals, rates, averages and
+// breakdowns for the filtered orders, and a check that delivered IsleDash
+// orders paid their drivers. ?format=csv exports one row per order (audited).
+adminRouter.get('/reports/shipping', async (req, res, next) => {
+  try {
+    const q = adminReportQuerySchema.parse(req.query);
+    const { orders, ...report } = await adminShippingReport(q, { escrowReleaseOn: env.ENABLE_ESCROW_RELEASE });
+    if (q.format === 'csv') {
+      await recordAuditEvent(req, { action: 'shipping.report_exported', targetType: 'report', targetId: 'shipping', metadata: { from: report.range.from, to: report.range.to, rows: orders.length } });
+      return sendCsv(res, 'islevendor-shipping', report.range, adminReportCsv(orders));
+    }
+    res.json(report);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// IsleDash parish zones: rural and unserved parishes, and fixed fees
+// between parishes (lib/isleDashZones.ts). PUT replaces them all. Audited
+// with before and after.
+adminRouter.get('/settings/isledash/zones', async (_req, res, next) => {
+  try {
+    res.json(zonesToJson(await loadZones()));
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.put('/settings/isledash/zones', async (req, res, next) => {
+  try {
+    const input = zonesSchema.parse(req.body);
+    const saved = await prisma.$transaction(async (tx) => {
+      const before = zonesToJson(await loadZones(tx));
+      await setZones(input, tx);
+      const after = zonesToJson(await loadZones(tx));
+      await recordAuditEvent(
+        req,
+        { action: 'settings.isledash_zones_changed', targetType: 'platform_settings', targetId: 'default', metadata: { before, after } },
         tx,
       );
       return after;

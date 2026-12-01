@@ -2,7 +2,8 @@ import { Decimal } from 'decimal.js';
 import { z } from 'zod';
 import type { DeliveryMethod, Prisma } from '@prisma/client';
 import { HttpError } from '../middleware/errorHandler.js';
-import { isleDashQuote, sellerPin, type IsleDashPricing, type IsleDashQuote, type MapPin } from './isleDashPricing.js';
+import { KM_PER_MILE, NO_TRAITS, isleDashQuote, sellerPin, type IsleDashPricing, type IsleDashQuote, type MapPin, type PackageTraits } from './isleDashPricing.js';
+import { canonicalParish, type Parish } from './parishes.js';
 
 // How an order can reach the customer, and what each way costs. The
 // business that packs the order (a shop, or the warehouse behind a reseller
@@ -25,6 +26,15 @@ import { isleDashQuote, sellerPin, type IsleDashPricing, type IsleDashQuote, typ
 export interface ShippingRate {
   baseFeeJmd: Decimal;
   extraItemPercent: number;
+  /** Charged once per delivery, on the first item (IsleDash's surcharges). */
+  perDeliveryJmd?: Decimal;
+}
+
+const perDelivery = (rate: ShippingRate) => rate.perDeliveryJmd ?? new Decimal(0);
+
+/** The first item's fee: the base fee plus anything charged once per delivery. */
+export function firstItemFee(rate: ShippingRate): Decimal {
+  return rate.baseFeeJmd.plus(perDelivery(rate));
 }
 
 const FREE: ShippingRate = { baseFeeJmd: new Decimal(0), extraItemPercent: 0 };
@@ -35,11 +45,11 @@ export function extraItemFee(rate: ShippingRate): Decimal {
 
 /** The fee for each of `units` items, in order: the first in full, the rest at the extra-item rate. Sums exactly to shippingTotal. */
 export function perItemFees(rate: ShippingRate, units: number): Decimal[] {
-  return Array.from({ length: units }, (_, i) => (i === 0 ? rate.baseFeeJmd : extraItemFee(rate)));
+  return Array.from({ length: units }, (_, i) => (i === 0 ? firstItemFee(rate) : extraItemFee(rate)));
 }
 
 export function shippingTotal(rate: ShippingRate, units: number): Decimal {
-  return units <= 0 ? new Decimal(0) : rate.baseFeeJmd.plus(extraItemFee(rate).times(units - 1));
+  return units <= 0 ? new Decimal(0) : firstItemFee(rate).plus(extraItemFee(rate).times(units - 1));
 }
 
 /** The columns deliveryOptionsFor needs — select these wherever a warehouse or shop is loaded for checkout. */
@@ -85,19 +95,32 @@ export interface DeliveryOption {
   detail: string | null;
   /** Whether the customer has to give a delivery address. */
   needsAddress: boolean;
-  /** IsleDash only: the road miles it was priced for; null when charged the fallback fee. */
+  /** IsleDash only: the road km it was priced for; null when charged the fallback fee. */
+  distanceKm: string | null;
+  /** distanceKm in miles, for app versions from before the switch to km. */
   distanceMiles: string | null;
   /** IsleDash only: the total pounds it was priced for. */
   weightLb: string | null;
+  /** IsleDash only: surcharges in the first item's fee, once per delivery. */
+  charges: { label: string; amountJmd: string }[];
+  /** IsleDash only: true when a fixed parish-to-parish fee replaced the distance fee. */
+  parishRate: boolean;
 }
 
 export function pickupLocationOf(seller: DeliverySettings): string {
   return `${seller.pickupAddress || seller.addressLine}, ${seller.parish}`;
 }
 
-/** What IsleDash costs from this seller to a buyer at `buyerPin`. */
-export function isleDashQuoteFor(seller: DeliverySettings, pricing: IsleDashPricing, buyerPin: MapPin | null, weightLb?: Decimal): IsleDashQuote {
-  return isleDashQuote(pricing, sellerPin(seller), buyerPin, weightLb);
+/** What IsleDash costs from this seller to a buyer at `buyerPin` in `buyerParish`. */
+export function isleDashQuoteFor(
+  seller: DeliverySettings,
+  pricing: IsleDashPricing,
+  buyerPin: MapPin | null,
+  weightLb?: Decimal,
+  buyerParish: Parish | null = null,
+  traits: PackageTraits = NO_TRAITS,
+): IsleDashQuote {
+  return isleDashQuote(pricing, sellerPin(seller), buyerPin, weightLb, { fromParish: canonicalParish(seller.parish), toParish: buyerParish }, traits);
 }
 
 /** The rate for `method` from this seller, or null if it doesn't offer it (or IsleDash can't reach the buyer). */
@@ -125,8 +148,10 @@ export function requireRate(seller: DeliverySettings, method: DeliveryMethod, is
 /** What the customer is told under the IsleDash option. */
 function isleDashDetail(quote: IsleDashQuote): string | null {
   if (!quote.available) return null;
-  const weight = quote.weightFeeJmd.greaterThan(0) ? ` · ${quote.weightLb.toDecimalPlaces(1).toString()} lb (+J$${quote.weightFeeJmd.toFixed(0)} for weight)` : '';
-  if (quote.distanceMiles) return `${quote.distanceMiles.toFixed(1)} mi from the seller${weight}`;
+  const charges = quote.breakdown.charges.map((c) => ` · ${c.label} +J$${c.amountJmd.toFixed(0)}`).join('');
+  const weight = `${quote.weightFeeJmd.greaterThan(0) ? ` · ${quote.weightLb.toDecimalPlaces(1).toString()} lb (+J$${quote.weightFeeJmd.toFixed(0)} for weight)` : ''}${charges}`;
+  if (quote.breakdown.basis === 'parish_rate') return `${quote.route.fromParish} to ${quote.route.toParish} rate${weight}`;
+  if (quote.distanceKm) return `${quote.distanceKm.toFixed(1)} km from the seller${weight}`;
   if (quote.missingPin === 'buyer') return `Standard fee${weight} — add a map pin to your address to price it by distance`;
   return `Standard fee${weight}`;
 }
@@ -140,12 +165,15 @@ export function deliveryOptionsFor(seller: DeliverySettings, isleDash: IsleDashQ
       method,
       label,
       feeJmd: shippingTotal(rate, units).toFixed(2),
-      firstItemFeeJmd: rate.baseFeeJmd.toFixed(2),
+      firstItemFeeJmd: firstItemFee(rate).toFixed(2),
       extraItemFeeJmd: extraItemFee(rate).toFixed(2),
       detail,
       needsAddress: method !== 'PICKUP',
-      distanceMiles: method === 'ISLEDASH' && isleDash.distanceMiles ? isleDash.distanceMiles.toFixed(1) : null,
+      distanceKm: method === 'ISLEDASH' && isleDash.distanceKm ? isleDash.distanceKm.toFixed(1) : null,
+      distanceMiles: method === 'ISLEDASH' && isleDash.distanceKm ? isleDash.distanceKm.dividedBy(KM_PER_MILE).toFixed(1) : null,
       weightLb: method === 'ISLEDASH' ? isleDash.weightLb.toFixed(1) : null,
+      charges: method === 'ISLEDASH' && isleDash.available ? isleDash.breakdown.charges.map((c) => ({ label: c.label, amountJmd: c.amountJmd.toFixed(2) })) : [],
+      parishRate: method === 'ISLEDASH' && isleDash.available && isleDash.breakdown.basis === 'parish_rate',
     };
   };
   const where = pickupLocationOf(seller);

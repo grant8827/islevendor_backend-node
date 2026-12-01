@@ -17,10 +17,14 @@ import { ITEMS_IN_ORDER, toItemView } from '../../lib/orderItems.js';
 import { consumePickupToken, issuePickupToken, verifyPickupToken } from '../../lib/pickupToken.js';
 import { checkDeliveryPhoto } from '../../lib/ocrClient.js';
 import { localUpload } from '../uploads/uploads.routes.js';
+import { driversForJob } from '../../lib/driverMatching.js';
+import { driverFitProblem, needsOfOrder } from '../../lib/vehicleCapacity.js';
+import { userRoom } from '../../lib/sessions.js';
+import { recordAuditEvent } from '../../lib/audit.js';
+import { summarizeItems } from '../../lib/orderItems.js';
+import type { Order } from '@prisma/client';
 
 export const dispatchRouter = Router();
-
-const DISPATCH_RADIUS_METERS = 10_000;
 // Cap on how many online drivers get the broadcast — a genuine fan-out to
 // "every online driver in range" is fine at this scale, but an unbounded
 // LIMIT-less query is one to avoid regardless.
@@ -88,41 +92,18 @@ dispatchRouter.post('/orders/:id/ready', requireAuth, requireRole(UserRole.WAREH
     }
 
     // Pickup point is the shop's location for a STORE order, the
-    // warehouse's for an AFFILIATE order — never both.
-    const nearbyDrivers = order.shopId
-      ? await prisma.$queryRaw<{ user_id: string }[]>`
-          SELECT dp.user_id
-          FROM driver_profiles dp
-          JOIN shops s ON s.id = ${order.shopId}::uuid
-          JOIN delivery_applications da
-            ON da.driver_id = dp.id AND da.shop_id = s.id AND da.status = 'APPROVED'
-          WHERE dp.is_online = TRUE
-            AND dp.is_kyc_approved = TRUE
-            AND dp.current_location IS NOT NULL
-            AND ST_DWithin(dp.current_location::geography, s.location::geography, ${DISPATCH_RADIUS_METERS})
-          ORDER BY dp.current_location <-> s.location
-          LIMIT ${MAX_DRIVERS_OFFERED}
-        `
-      : await prisma.$queryRaw<{ user_id: string }[]>`
-          SELECT dp.user_id
-          FROM driver_profiles dp
-          JOIN warehouses w ON w.id = ${order.warehouseId}::uuid
-          JOIN delivery_applications da
-            ON da.driver_id = dp.id AND da.warehouse_id = w.id AND da.status = 'APPROVED'
-          WHERE dp.is_online = TRUE
-            AND dp.is_kyc_approved = TRUE
-            AND dp.current_location IS NOT NULL
-            AND ST_DWithin(dp.current_location::geography, w.location::geography, ${DISPATCH_RADIUS_METERS})
-          ORDER BY dp.current_location <-> w.location
-          LIMIT ${MAX_DRIVERS_OFFERED}
-        `;
-
-    if (nearbyDrivers.length === 0) {
-      return res.json({ order, dispatched: false, reason: 'None of your accepted drivers are online within 10km' });
+    // warehouse's for an AFFILIATE order — never both. Only drivers whose
+    // vehicle can carry it (lib/vehicleCapacity.ts).
+    const driverIds = await driversForJob(sellerOf(order), needsOfOrder(order), MAX_DRIVERS_OFFERED);
+    if (driverIds.length === 0) {
+      return res.json({
+        order,
+        dispatched: false,
+        reason: 'None of your accepted drivers who can carry this are online within 10km — it stays on the IsleDash job board for them',
+      });
     }
 
-    const driverIds = nearbyDrivers.map((d) => d.user_id);
-    await offerJobToDrivers(getSocketServer(), order.id, driverIds);
+    await offerJobToDrivers(getSocketServer(), order.id, driverIds, { express: order.isExpress });
     res.json({ order, dispatched: true, offeredTo: driverIds });
   } catch (err) {
     next(err);
@@ -309,6 +290,8 @@ dispatchRouter.post('/orders/:id/scan-pickup', requireAuth, requireRole(UserRole
         });
         if (!pickedUp) throw new HttpError(409, 'This package was just picked up');
       } else {
+        const problem = await driverFitProblem(driverId, needsOfOrder(order));
+        if (problem) throw new HttpError(409, `Your vehicle can't take this delivery: ${problem}`);
         const claimed = await claimJobForDriver(getSocketServer(), orderId, driverId, 'Picked up — label scanned', { pickedUp: true });
         if (!claimed) throw new HttpError(409, 'This package was just claimed by another driver');
       }
@@ -363,6 +346,326 @@ dispatchRouter.post('/orders/:id/complete', requireAuth, requireRole(UserRole.WA
       return tx.order.findUniqueOrThrow({ where: { id: existing.id } });
     });
     res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ── Slice 4: job board, assignment, progress, failed deliveries, returns ────
+
+const sellerOf = (order: Pick<Order, 'shopId' | 'warehouseId'>) => (order.shopId ? { shopId: order.shopId } : { warehouseId: order.warehouseId! });
+
+/** Live update to the seller's room and the customer — best-effort. */
+function notifyOrderUpdate(order: Pick<Order, 'id' | 'shopId' | 'warehouseId' | 'customerId'>, event: string, payload: Record<string, unknown>) {
+  try {
+    const io = getSocketServer();
+    io.to(order.shopId ? `shop_${order.shopId}` : `warehouse_${order.warehouseId}`).emit(event, { orderId: order.id, ...payload });
+    io.to(userRoom(order.customerId)).emit(event, { orderId: order.id, ...payload });
+  } catch {
+    // No socket server (a script) — they see it on their next load.
+  }
+}
+
+const JOB_BOARD_LIMIT = 50;
+
+// The IsleDash job board: every job a driver could take right now — ready,
+// unassigned, from a business that has accepted them, and that their
+// vehicle can carry. Express first, then oldest first. Offers over the
+// socket only reach drivers online nearby for 30 seconds; this is where
+// everyone else finds work.
+dispatchRouter.get('/jobs', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
+  try {
+    if (!(await isEligibleDriver(req.user!))) throw new HttpError(403, 'Your driver account is not approved for deliveries yet');
+    const profile = await prisma.driverProfile.findUniqueOrThrow({ where: { userId: req.user!.sub }, select: { id: true } });
+    const accepted = await prisma.deliveryApplication.findMany({ where: { driverId: profile.id, status: 'APPROVED' }, select: { shopId: true, warehouseId: true } });
+    const shopIds = accepted.flatMap((a) => (a.shopId ? [a.shopId] : []));
+    const warehouseIds = accepted.flatMap((a) => (a.warehouseId ? [a.warehouseId] : []));
+    if (!shopIds.length && !warehouseIds.length) return res.json({ jobs: [], note: 'Apply to deliver for a business to see its jobs here' });
+
+    const open = await prisma.order.findMany({
+      where: {
+        status: 'READY_FOR_PICKUP',
+        deliveryMethod: 'ISLEDASH',
+        driverId: null,
+        OR: [{ shopId: { in: shopIds } }, { warehouseId: { in: warehouseIds } }],
+      },
+      include: {
+        items: ITEMS_IN_ORDER,
+        shop: { select: { shopName: true, addressLine: true, pickupAddress: true, parish: true } },
+        warehouse: { select: { name: true, addressLine: true, parish: true } },
+      },
+      orderBy: [{ isExpress: 'desc' }, { createdAt: 'asc' }],
+      take: JOB_BOARD_LIMIT * 2,
+    });
+
+    const jobs = [];
+    for (const o of open) {
+      const problem = await driverFitProblem(req.user!.sub, needsOfOrder(o));
+      jobs.push({
+        id: o.id,
+        isExpress: o.isExpress,
+        itemTitle: summarizeItems(o.items),
+        units: o.quantity,
+        pickupFrom: o.shop ? o.shop.shopName : (o.warehouse?.name ?? null),
+        pickupAddress: o.shop ? `${o.shop.pickupAddress || o.shop.addressLine}, ${o.shop.parish}` : o.warehouse ? `${o.warehouse.addressLine}, ${o.warehouse.parish}` : null,
+        // Where it's going, roughly: the exact address comes with the job.
+        deliveryParish: o.deliveryParish,
+        distanceKm: o.deliveryDistanceKm,
+        weightLb: o.deliveryWeightLb,
+        longestSideIn: o.packageLongestSideIn,
+        needsRefrigeration: o.needsRefrigeration,
+        driverFeeJmd: o.driverFeeJmd,
+        placedAt: o.createdAt,
+        // Shown, not hidden: a driver should see why a job isn't theirs.
+        canTake: problem === null,
+        cantTakeReason: problem,
+      });
+    }
+    res.json({ jobs: jobs.slice(0, JOB_BOARD_LIMIT) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** The checks before a driver may be given a job: approved, accepted by its business, vehicle fits. */
+async function assertCanTake(driverUserId: string, order: Order) {
+  if (order.deliveryMethod !== 'ISLEDASH') throw new HttpError(409, 'This order isn’t going out with IsleDash');
+  if (order.status !== 'READY_FOR_PICKUP' || order.driverId) throw new HttpError(409, 'This job has already been taken');
+  if (!(await isAcceptedByOrderSeller(driverUserId, order))) {
+    throw new HttpError(403, "This driver isn't one of the business's accepted drivers");
+  }
+  const problem = await driverFitProblem(driverUserId, needsOfOrder(order));
+  if (problem) throw new HttpError(409, `The vehicle can't take this delivery: ${problem}`);
+}
+
+// A driver takes a job from the board (or from an offer, without the socket).
+// First come, first served — claimJobForDriver decides a race.
+dispatchRouter.post('/orders/:id/accept', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
+  try {
+    if (!(await isEligibleDriver(req.user!))) throw new HttpError(403, 'Your driver account is not approved for deliveries yet');
+    const order = await prisma.order.findUnique({ where: { id: String(req.params.id) } });
+    if (!order) throw new HttpError(404, 'Order not found');
+    await assertCanTake(req.user!.sub, order);
+    const claimed = await claimJobForDriver(getSocketServer(), order.id, req.user!.sub, 'Accepted by the driver — on the way to collect it', { pickedUp: false });
+    if (!claimed) throw new HttpError(409, 'Another driver just took this job');
+    notifyOrderUpdate(order, 'ORDER_DRIVER_ASSIGNED', { driverId: req.user!.sub });
+    res.json(toOrderDto(await prisma.order.findUniqueOrThrow({ where: { id: order.id } }), 'DRIVER'));
+  } catch (err) {
+    next(err);
+  }
+});
+
+const assignSchema = z.object({ driverId: z.string().uuid() });
+
+// IsleVendor assigns a job to a particular driver by hand — the same checks
+// as a driver taking it themselves. Audited.
+dispatchRouter.post('/orders/:id/assign', requireAuth, requireRole(UserRole.ADMIN), async (req, res, next) => {
+  try {
+    const { driverId } = assignSchema.parse(req.body);
+    const order = await prisma.order.findUnique({ where: { id: String(req.params.id) } });
+    if (!order) throw new HttpError(404, 'Order not found');
+    const driver = await prisma.user.findUnique({ where: { id: driverId }, select: { role: true } });
+    if (!driver || !(await isEligibleDriver({ sub: driverId, role: driver.role } as AuthTokenPayload))) {
+      throw new HttpError(400, 'That person isn’t an approved IsleDash driver');
+    }
+    await assertCanTake(driverId, order);
+    const claimed = await claimJobForDriver(getSocketServer(), order.id, driverId, 'Assigned to a driver by IsleVendor', { pickedUp: false });
+    if (!claimed) throw new HttpError(409, 'Another driver just took this job');
+    await recordAuditEvent(req, { action: 'dispatch.driver_assigned', targetType: 'order', targetId: order.id, metadata: { driverId } });
+    try {
+      getSocketServer().to(`driver_${driverId}`).emit('JOB_ASSIGNED', { orderId: order.id, byAdmin: true });
+    } catch {
+      // No socket server — the driver sees it in their deliveries.
+    }
+    notifyOrderUpdate(order, 'ORDER_DRIVER_ASSIGNED', { driverId });
+    res.json(await prisma.order.findUniqueOrThrow({ where: { id: order.id } }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+const PROGRESS = {
+  EN_ROUTE_TO_PICKUP: { from: 'READY_FOR_PICKUP', note: 'Driver on the way to collect it' },
+  OUT_FOR_DELIVERY: { from: 'PICKED_UP', note: 'Out for delivery' },
+  ARRIVING: { from: 'PICKED_UP', note: 'Driver arriving' },
+} as const;
+const progressSchema = z.object({ stage: z.enum(['EN_ROUTE_TO_PICKUP', 'OUT_FOR_DELIVERY', 'ARRIVING']) });
+
+// The driver's progress between the statuses that move money: on the way to
+// the seller, out for delivery, arriving. Goes on the tracking timeline and
+// to the seller and customer live; the status itself doesn't change.
+dispatchRouter.post('/orders/:id/progress', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
+  try {
+    const { stage } = progressSchema.parse(req.body);
+    const order = await prisma.order.findUnique({ where: { id: String(req.params.id) } });
+    if (!order) throw new HttpError(404, 'Order not found');
+    if (order.driverId !== req.user!.sub) throw new HttpError(403, 'You are not assigned to this order');
+    const step = PROGRESS[stage];
+    if (order.status !== step.from) throw new HttpError(409, `Not now — this order is ${order.status.replaceAll('_', ' ').toLowerCase()}`);
+    await logTrackingEvent(prisma, order.id, order.status, { note: step.note, postedBy: req.user!.sub });
+    notifyOrderUpdate(order, 'ORDER_TRACKING_UPDATE', { stage, note: step.note });
+    res.status(201).json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const FAILURE_LABELS = {
+  CUSTOMER_UNAVAILABLE: 'The customer wasn’t available',
+  WRONG_ADDRESS: 'The address was wrong or couldn’t be found',
+  REFUSED: 'The customer refused the delivery',
+  UNSAFE_LOCATION: 'The location wasn’t safe',
+  DAMAGED: 'The package was damaged',
+  OTHER: 'Another problem',
+} as const;
+const failedSchema = z
+  .object({
+    reason: z.enum(['CUSTOMER_UNAVAILABLE', 'WRONG_ADDRESS', 'REFUSED', 'UNSAFE_LOCATION', 'DAMAGED', 'OTHER']),
+    note: z.string().trim().max(500).optional(),
+  })
+  .refine((v) => v.reason !== 'OTHER' || (v.note && v.note.length > 0), { message: 'Say what went wrong', path: ['note'] });
+
+// A delivery that couldn't be made: the IsleDash driver on it (once picked
+// up), or the business on its own delivery (once sent out). The money stays
+// held — nobody is paid for a delivery that didn't happen. The package goes
+// back to the business, which confirms it (POST /orders/:id/returned).
+dispatchRouter.post('/orders/:id/failed', requireAuth, requireRole(UserRole.DRIVER, UserRole.WAREHOUSE, UserRole.STORE, UserRole.ADMIN), async (req, res, next) => {
+  try {
+    const { reason, note } = failedSchema.parse(req.body);
+    const orderId = String(req.params.id);
+    let order: Order;
+    let from: 'PICKED_UP' | 'READY_FOR_PICKUP';
+    if (req.user!.role === UserRole.DRIVER) {
+      const found = await prisma.order.findUnique({ where: { id: orderId } });
+      if (!found) throw new HttpError(404, 'Order not found');
+      if (found.driverId !== req.user!.sub) throw new HttpError(403, 'You are not assigned to this order');
+      order = found;
+      from = 'PICKED_UP';
+    } else {
+      order = await loadOrderForSeller(orderId, req.user!);
+      if (order.deliveryMethod !== 'SELLER_DELIVERY') {
+        throw new HttpError(409, order.deliveryMethod === 'ISLEDASH' ? 'The IsleDash driver reports a failed delivery' : 'A pickup order isn’t delivered');
+      }
+      from = 'READY_FOR_PICKUP';
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const moved = await tx.order.updateMany({
+        where: { id: order.id, status: from },
+        data: { status: 'DELIVERY_FAILED', deliveryFailureReason: reason, deliveryFailureNote: note || null, deliveryFailedAt: new Date() },
+      });
+      if (moved.count === 0) throw new HttpError(409, `This delivery can't be marked failed (status: ${order.status.replaceAll('_', ' ')})`);
+      await logTrackingEvent(tx, order.id, 'DELIVERY_FAILED', { note: `Delivery failed: ${FAILURE_LABELS[reason]}${note ? ` — ${note}` : ''}`, postedBy: req.user!.sub });
+      return tx.order.findUniqueOrThrow({ where: { id: order.id } });
+    });
+    notifyOrderUpdate(updated, 'ORDER_DELIVERY_FAILED', { reason, note: note ?? null });
+    res.json(req.user!.role === UserRole.DRIVER ? toOrderDto(updated, 'DRIVER') : updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const returnedSchema = z.object({
+  // Put the items back in stock (the package came back unopened).
+  restock: z.boolean().default(false),
+  note: z.string().trim().max(500).optional(),
+});
+
+// The business has its package back after a failed delivery. Optionally
+// restocks the items. Money is unchanged: a refund is the business's or
+// IsleVendor's call, through the existing refund.
+dispatchRouter.post('/orders/:id/returned', requireAuth, requireRole(UserRole.WAREHOUSE, UserRole.STORE, UserRole.ADMIN), async (req, res, next) => {
+  try {
+    const { restock, note } = returnedSchema.parse(req.body ?? {});
+    const existing = await loadOrderForSeller(String(req.params.id), req.user!);
+    const updated = await prisma.$transaction(async (tx) => {
+      const moved = await tx.order.updateMany({ where: { id: existing.id, status: 'DELIVERY_FAILED' }, data: { status: 'RETURNED', returnedAt: new Date() } });
+      if (moved.count === 0) throw new HttpError(409, `Only a failed delivery can be marked returned (status: ${existing.status.replaceAll('_', ' ')})`);
+      if (restock) {
+        const items = await tx.orderItem.findMany({ where: { orderId: existing.id }, include: { storeListing: { select: { masterProductId: true } } } });
+        for (const item of items) {
+          if (item.shopProductId) await tx.shopProduct.updateMany({ where: { id: item.shopProductId }, data: { stockQuantity: { increment: item.quantity } } });
+          else if (item.storeListing) await tx.masterProduct.updateMany({ where: { id: item.storeListing.masterProductId }, data: { stockQuantity: { increment: item.quantity } } });
+        }
+      }
+      const what = `Returned to the seller${restock ? ' and put back in stock' : ''}`;
+      await logTrackingEvent(tx, existing.id, 'RETURNED', { note: note ? `${what} — ${note}` : what, postedBy: req.user!.sub });
+      return tx.order.findUniqueOrThrow({ where: { id: existing.id } });
+    });
+    notifyOrderUpdate(updated, 'ORDER_RETURNED', {});
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const courierSchema = z.object({
+  courierName: z.string().trim().min(1).max(100),
+  trackingNumber: z.string().trim().max(100).nullish(),
+  trackingUrl: z
+    .string()
+    .trim()
+    .url()
+    .max(500)
+    .refine((u) => /^https?:\/\//i.test(u), { message: 'Use a web link (https://…)' })
+    .nullish(),
+  // What the business paid the courier, for its shipping report.
+  courierCostJmd: z.number().min(0).max(1_000_000).nullish(),
+});
+
+// The business's own delivery, sent with an outside courier: who, and how
+// to track it. Shown to the customer.
+dispatchRouter.put('/orders/:id/courier', requireAuth, requireRole(UserRole.WAREHOUSE, UserRole.STORE, UserRole.ADMIN), async (req, res, next) => {
+  try {
+    const input = courierSchema.parse(req.body);
+    const existing = await loadOrderForSeller(String(req.params.id), req.user!);
+    if (existing.deliveryMethod !== 'SELLER_DELIVERY') throw new HttpError(409, 'Courier details are for orders you deliver yourself');
+    if (!['PACKING', 'READY_FOR_PICKUP', 'DELIVERED', 'DELIVERY_FAILED', 'RETURNED'].includes(existing.status)) {
+      throw new HttpError(409, `Courier details can't be changed now (status: ${existing.status.replaceAll('_', ' ')})`);
+    }
+    const updated = await prisma.$transaction(async (tx) => {
+      const order = await tx.order.update({
+        where: { id: existing.id },
+        data: {
+          courierName: input.courierName,
+          trackingNumber: input.trackingNumber || null,
+          trackingUrl: input.trackingUrl || null,
+          ...(input.courierCostJmd !== undefined ? { courierCostJmd: input.courierCostJmd } : {}),
+        },
+      });
+      await logTrackingEvent(tx, existing.id, existing.status, {
+        note: `Sent with ${input.courierName}${input.trackingNumber ? ` — tracking ${input.trackingNumber}` : ''}`,
+        postedBy: req.user!.sub,
+      });
+      return order;
+    });
+    notifyOrderUpdate(updated, 'ORDER_TRACKING_UPDATE', { courierName: updated.courierName, trackingNumber: updated.trackingNumber });
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+
+// For an admin assigning a job by hand: the drivers its business has
+// accepted, whether each is approved, online, and has a vehicle that fits.
+dispatchRouter.get('/orders/:id/candidates', requireAuth, requireRole(UserRole.ADMIN), async (req, res, next) => {
+  try {
+    const order = await prisma.order.findUnique({ where: { id: String(req.params.id) } });
+    if (!order) throw new HttpError(404, 'Order not found');
+    const applications = await prisma.deliveryApplication.findMany({
+      where: { ...sellerOf(order), status: 'APPROVED' },
+      include: { driver: { select: { userId: true, isOnline: true, isKycApproved: true, applicantStatus: true, vehicleType: true, user: { select: { fullName: true, phoneNumber: true } } } } },
+    });
+    const candidates = [];
+    for (const a of applications) {
+      const d = a.driver;
+      const approved = d.isKycApproved && d.applicantStatus !== 'REJECTED';
+      const problem = approved ? await driverFitProblem(d.userId, needsOfOrder(order)) : 'Not approved for deliveries';
+      candidates.push({ driverId: d.userId, name: d.user.fullName, phone: d.user.phoneNumber, vehicleType: d.vehicleType, isOnline: d.isOnline, canTake: problem === null, reason: problem });
+    }
+    candidates.sort((x, y) => Number(y.canTake) - Number(x.canTake) || Number(y.isOnline) - Number(x.isOnline));
+    res.json({ candidates });
   } catch (err) {
     next(err);
   }

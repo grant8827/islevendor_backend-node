@@ -3,21 +3,35 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Decimal } from 'decimal.js';
 import { api, createShop, createUser, prisma, startServer, type TestServer, type TestUser } from './helpers.js';
-import { isleDashQuote, weightFee, type IsleDashPricing } from '../src/lib/isleDashPricing.js';
+import { isleDashQuote, weightFee, type IsleDashPricing, NO_ZONES } from '../src/lib/isleDashPricing.js';
 
 const pricing: IsleDashPricing = {
   baseFeeJmd: new Decimal(300),
-  includedMiles: new Decimal(0),
-  perMileJmd: new Decimal(0),
+  includedKm: new Decimal(0),
+  perKmJmd: new Decimal(0),
   minFeeJmd: new Decimal(0),
   maxFeeJmd: new Decimal(500),
-  maxMiles: null,
+  maxKm: null,
   extraItemPercent: 50,
   fallbackFeeJmd: new Decimal(300),
   roadAdjustPercent: 30,
   includedWeightLb: new Decimal(10),
   perPoundJmd: new Decimal(50),
   maxWeightLb: new Decimal(100),
+  volumetricEnabled: false,
+  volumetricDivisor: new Decimal(139),
+  driverSharePercent: 100,
+  fragileSurchargeJmd: new Decimal(0),
+  refrigerationSurchargeJmd: new Decimal(0),
+  oversizedSurchargeJmd: new Decimal(0),
+  oversizedSideIn: null,
+  heavySurchargeJmd: new Decimal(0),
+  heavyPackageLb: null,
+  ruralSurchargeJmd: new Decimal(0),
+  fuelSurchargePercent: new Decimal(0),
+  expressEnabled: false,
+  expressSurchargeJmd: new Decimal(0),
+  zones: NO_ZONES,
 };
 const lb = (n: number) => new Decimal(n);
 

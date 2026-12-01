@@ -6,6 +6,9 @@ import { prisma } from '../../lib/prisma.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { HttpError } from '../../middleware/errorHandler.js';
 import { imageUrlSchema } from '../../lib/validation.js';
+import { productShippingSchema } from '../../lib/productShipping.js';
+import { FREE_SHIPPING_POLICY_VERSION, freeShippingProductData, productFreeShippingSchema } from '../../lib/freeShipping.js';
+import { recordAuditEvent } from '../../lib/audit.js';
 import { createWithGeneratedSku } from '../../lib/sku.js';
 import { computeAffiliatePricing } from '../../lib/pricing.js';
 import { refundOrder } from '../ledger/ledger.service.js';
@@ -116,7 +119,7 @@ warehouseRouter.get('/vacancies', async (req, res, next) => {
   }
 });
 
-const createProductSchema = z.object({
+const createProductSchema = productShippingSchema.merge(productFreeShippingSchema).extend({
   warehouseId: z.string().uuid(),
   title: z.string().min(1),
   description: z.string().optional(),
@@ -131,8 +134,6 @@ const createProductSchema = z.object({
   // instructions, etc.
   productDetails: z.string().max(4000).optional(),
   stockQuantity: z.number().int().min(0).default(0),
-  // Pounds per unit, for IsleDash weight pricing; left out counts as 0.
-  weightLb: z.number().min(0).max(10_000).nullable().optional(),
   // images[0] is the main photo; the rest are gallery-only. SKU is no
   // longer taken from the seller — it's generated server-side below.
   images: z.array(imageUrlSchema).min(1),
@@ -146,8 +147,11 @@ warehouseRouter.post('/products', requireAuth, requireRole(UserRole.WAREHOUSE, U
     // belongs to is an explicit choice on the add-product form, not
     // implied by whichever warehouse happens to be selected in the
     // dashboard's switcher — see warehouse/ProductsPanel.jsx.
-    const { warehouse } = await assertWarehouseAccess(input.warehouseId, req.user!);
+    const { warehouse, access } = await assertWarehouseAccess(input.warehouseId, req.user!);
     assertApprovedSeller(warehouse, 'warehouse');
+    // Free shipping commits the warehouse's money: owner and admins only.
+    if (input.offersFreeShipping && access === 'STAFF') throw new HttpError(403, 'Only a warehouse admin can offer free shipping');
+    const free = freeShippingProductData(input, null, req.user!.sub);
 
     const product = await createWithGeneratedSku(input.category, (sku) =>
       prisma.masterProduct.create({
@@ -163,11 +167,23 @@ warehouseRouter.post('/products', requireAuth, requireRole(UserRole.WAREHOUSE, U
           productDetails: input.productDetails,
           stockQuantity: input.stockQuantity,
           weightLb: input.weightLb ?? null,
+          packagingWeightLb: input.packagingWeightLb ?? null,
+          packageLengthIn: input.packageLengthIn ?? null,
+          packageWidthIn: input.packageWidthIn ?? null,
+          packageHeightIn: input.packageHeightIn ?? null,
+          packageType: input.packageType ?? null,
+          isFragile: input.isFragile ?? false,
+          isPerishable: input.isPerishable ?? false,
+          needsRefrigeration: input.needsRefrigeration ?? false,
+          ...free.data,
           imageUrl: input.images[0],
           images: input.images,
         },
       }),
     );
+    if (free.enabled) {
+      await recordAuditEvent(req, { action: 'product.free_shipping_enabled', targetType: 'master_product', targetId: product.id, metadata: { policyVersion: FREE_SHIPPING_POLICY_VERSION, warehouseId: warehouse.id } });
+    }
 
     res.status(201).json(product);
   } catch (err) {
@@ -182,7 +198,7 @@ async function assertProductAccess(productId: string, user: NonNullable<Request[
   return product;
 }
 
-const updateProductSchema = z.object({
+const updateProductSchema = productShippingSchema.merge(productFreeShippingSchema).extend({
   title: z.string().min(1).optional(),
   description: z.string().nullable().optional(),
   category: z.string().min(1).optional(),
@@ -191,7 +207,6 @@ const updateProductSchema = z.object({
   condition: z.enum(['NEW', 'USED']).optional(),
   productDetails: z.string().max(4000).nullable().optional(),
   stockQuantity: z.number().int().min(0).optional(),
-  weightLb: z.number().min(0).max(10_000).nullable().optional(),
   images: z.array(imageUrlSchema).min(1).optional(),
   isActive: z.boolean().optional(),
 });
@@ -201,14 +216,22 @@ const updateProductSchema = z.object({
 // are really the same "update this product" action.
 warehouseRouter.patch('/products/:id', requireAuth, requireRole(UserRole.WAREHOUSE, UserRole.ADMIN), async (req, res, next) => {
   try {
-    const { images, ...rest } = updateProductSchema.parse(req.body);
+    const { images, offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion, ...rest } = updateProductSchema.parse(req.body);
     const product = await assertProductAccess(String(req.params.id), req.user!);
+    if (offersFreeShipping && !product.offersFreeShipping) {
+      // Free shipping commits the warehouse's money: owner and admins only.
+      await assertWarehouseAccess(product.warehouseId, req.user!, { adminOnly: true });
+    }
+    const free = freeShippingProductData({ offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion }, product, req.user!.sub);
 
     const updated = await prisma.masterProduct.update({
       where: { id: product.id },
       // imageUrl always mirrors images[0] — see schema.prisma comment.
-      data: { ...rest, ...(images ? { images, imageUrl: images[0] } : {}) },
+      data: { ...rest, ...free.data, ...(images ? { images, imageUrl: images[0] } : {}) },
     });
+    if (free.enabled) {
+      await recordAuditEvent(req, { action: 'product.free_shipping_enabled', targetType: 'master_product', targetId: product.id, metadata: { policyVersion: FREE_SHIPPING_POLICY_VERSION, warehouseId: product.warehouseId } });
+    }
     res.json(updated);
   } catch (err) {
     next(err);

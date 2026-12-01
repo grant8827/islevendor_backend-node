@@ -41,3 +41,35 @@ export const PARISH_COORDS: Record<Parish, { lat: number; lng: number }> = {
 export function isParish(value: string): value is Parish {
   return (PARISHES as readonly string[]).includes(value);
 }
+
+const parishKey = (name: string) =>
+  name
+    .toLowerCase()
+    .replace(/\bsaint\b/g, 'st')
+    .replace(/[^a-z]/g, '');
+const BY_KEY = new Map(PARISHES.map((p) => [parishKey(p), p]));
+
+/** A parish name as stored ("St Andrew", "saint andrew", "St. Andrew") as one of PARISHES, or null if it isn't one. */
+export function canonicalParish(name: string | null | undefined): Parish | null {
+  return name ? (BY_KEY.get(parishKey(name)) ?? null) : null;
+}
+
+/**
+ * The parish whose centre is nearest a map pin. Rough near parish borders
+ * (Kingston and St. Andrew especially), so only a fallback for when the
+ * customer hasn't said which parish they're in.
+ */
+export function nearestParish(pin: { latitude: number; longitude: number }): Parish {
+  let best: Parish = PARISHES[0];
+  let bestDistance = Infinity;
+  for (const parish of PARISHES) {
+    const c = PARISH_COORDS[parish];
+    // Flat-earth distance is fine for ranking points this close together.
+    const d = (c.lat - pin.latitude) ** 2 + ((c.lng - pin.longitude) * Math.cos((pin.latitude * Math.PI) / 180)) ** 2;
+    if (d < bestDistance) {
+      best = parish;
+      bestDistance = d;
+    }
+  }
+  return best;
+}

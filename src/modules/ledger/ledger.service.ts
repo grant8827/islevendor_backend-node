@@ -120,12 +120,29 @@ export async function creditOrderPayment(
   // rows against the same recipient would collide. Phase 4 (dispatch) must
   // split the driver's cut out of this combined balance into the driver's
   // own ledger account once a driver accepts the job.
-  const platformHeldAmount = new Decimal(order.driverFeeJmd.toString()).plus(order.platformCommissionJmd.toString()).toFixed(2);
+  // IsleVendor's share of an IsleDash fee (isleDashCommissionJmd) is held
+  // here too, and stays with the platform when the driver's part moves.
+  const platformHeldAmount = new Decimal(order.driverFeeJmd.toString())
+    .plus(order.platformCommissionJmd.toString())
+    .plus(order.isleDashCommissionJmd.toString())
+    .toFixed(2);
 
   // On a SELLER_DELIVERY order the business delivers it itself, so its own
   // delivery fee goes to whichever business packs it: the shop, or the
   // warehouse behind a reseller listing. Zero for every other method.
   const sellerDeliveryFee = new Decimal(order.sellerDeliveryFeeJmd.toString());
+
+  // Free shipping the business pays (lib/freeShipping.ts): the customer
+  // didn't pay this part of the delivery fee, so it comes off the business's
+  // own leg — the platform leg above still holds the full fee for the driver.
+  // Checkout made sure the leg covers it; if it somehow doesn't, failing
+  // beats crediting a negative amount.
+  const vendorShipping = new Decimal(order.vendorShippingJmd.toString());
+  const sellerLeg = (amount: Decimal) => {
+    const net = amount.minus(vendorShipping);
+    if (net.isNegative()) throw new HttpError(409, `Order ${order.id}: the seller's free-shipping cost exceeds its earnings; needs reconciliation`);
+    return net.toFixed(2);
+  };
 
   let legs: { recipientAccountId: string; amountJmd: Prisma.Decimal | string }[];
   if (order.shopId) {
@@ -136,7 +153,7 @@ export async function creditOrderPayment(
       where: { accountType: 'STORE', user: { shops: { some: { id: order.shopId } } } },
     });
     legs = [
-      { recipientAccountId: shopAccount.id, amountJmd: new Decimal(order.resellerMarginJmd.toString()).plus(sellerDeliveryFee).toFixed(2) },
+      { recipientAccountId: shopAccount.id, amountJmd: sellerLeg(new Decimal(order.resellerMarginJmd.toString()).plus(sellerDeliveryFee)) },
       { recipientAccountId: platformAccount.id, amountJmd: platformHeldAmount },
     ];
   } else {
@@ -152,7 +169,7 @@ export async function creditOrderPayment(
       // Sold on the warehouse's own house store: there's no reseller, so
       // the margin is the warehouse's too — one leg for both.
       legs = [
-        { recipientAccountId: warehouseAccount.id, amountJmd: warehouseLeg.plus(order.resellerMarginJmd.toString()).toFixed(2) },
+        { recipientAccountId: warehouseAccount.id, amountJmd: sellerLeg(warehouseLeg.plus(order.resellerMarginJmd.toString())) },
         { recipientAccountId: platformAccount.id, amountJmd: platformHeldAmount },
       ];
     } else {
@@ -160,7 +177,7 @@ export async function creditOrderPayment(
         where: { accountType: 'RESELLER', user: { resellerStore: { id: order.resellerStoreId! } } },
       });
       legs = [
-        { recipientAccountId: warehouseAccount.id, amountJmd: warehouseLeg.toFixed(2) },
+        { recipientAccountId: warehouseAccount.id, amountJmd: sellerLeg(warehouseLeg) },
         { recipientAccountId: resellerAccount.id, amountJmd: order.resellerMarginJmd },
         { recipientAccountId: platformAccount.id, amountJmd: platformHeldAmount },
       ];

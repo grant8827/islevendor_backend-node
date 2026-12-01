@@ -96,6 +96,8 @@ export function toOrderDto(order: Order, access: OrderAccess) {
         resellerStoreId: order.resellerStoreId,
         driverId: order.driverId,
         wholesaleTotalJmd: order.wholesaleTotalJmd,
+        // Free shipping the warehouse paid, out of this order's earnings.
+        vendorShippingJmd: order.vendorShippingJmd,
         proofOfDeliveryImageUrl: order.proofOfDeliveryImageUrl,
       };
     case 'RESELLER':
@@ -115,6 +117,8 @@ export function toOrderDto(order: Order, access: OrderAccess) {
         resellerMarginJmd: order.resellerMarginJmd,
         driverFeeJmd: order.driverFeeJmd,
         platformCommissionJmd: order.platformCommissionJmd,
+        // Free shipping the shop paid, out of this order's earnings.
+        vendorShippingJmd: order.vendorShippingJmd,
         proofOfDeliveryImageUrl: order.proofOfDeliveryImageUrl,
       };
   }

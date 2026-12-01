@@ -10,6 +10,9 @@ import { mapPinSchema } from '../../lib/customerAddress.js';
 import { setSellerPin } from '../../lib/sellerLocation.js';
 import { APPROVED_SELLER, assertApprovedSeller, assertHasPayoutDetails } from '../../lib/eligibility.js';
 import { imageUrlSchema } from '../../lib/validation.js';
+import { productShippingSchema } from '../../lib/productShipping.js';
+import { FREE_SHIPPING_POLICY_VERSION, freeShippingProductData, productFreeShippingSchema } from '../../lib/freeShipping.js';
+import { recordAuditEvent } from '../../lib/audit.js';
 import { createWithGeneratedSku } from '../../lib/sku.js';
 import { refundOrder } from '../ledger/ledger.service.js';
 
@@ -124,7 +127,7 @@ shopRouter.put('/:shopId/location', requireAuth, requireRole(UserRole.STORE, Use
   }
 });
 
-const createProductSchema = z.object({
+const createProductSchema = productShippingSchema.merge(productFreeShippingSchema).extend({
   shopId: z.string().uuid(),
   title: z.string().min(1),
   description: z.string().optional(),
@@ -133,8 +136,6 @@ const createProductSchema = z.object({
   discountPercent: z.number().int().min(0).max(90).default(0),
   isFeatured: z.boolean().default(false),
   stockQuantity: z.number().int().min(0).default(0),
-  // Pounds per unit, for IsleDash weight pricing; left out counts as 0.
-  weightLb: z.number().min(0).max(10_000).nullable().optional(),
   // images[0] is the main photo; the rest are gallery-only. SKU is no
   // longer taken from the seller — it's generated server-side below.
   images: z.array(imageUrlSchema).min(1),
@@ -145,6 +146,7 @@ shopRouter.post('/products', requireAuth, requireRole(UserRole.STORE, UserRole.A
     const input = createProductSchema.parse(req.body);
     const shop = await assertOwnsShop(input.shopId, req.user!.sub, req.user!.role === UserRole.ADMIN);
     assertApprovedSeller(shop, 'shop');
+    const free = freeShippingProductData(input, null, req.user!.sub);
 
     const product = await createWithGeneratedSku(input.category, (sku) =>
       prisma.shopProduct.create({
@@ -159,11 +161,23 @@ shopRouter.post('/products', requireAuth, requireRole(UserRole.STORE, UserRole.A
           isFeatured: input.isFeatured,
           stockQuantity: input.stockQuantity,
           weightLb: input.weightLb ?? null,
+          packagingWeightLb: input.packagingWeightLb ?? null,
+          packageLengthIn: input.packageLengthIn ?? null,
+          packageWidthIn: input.packageWidthIn ?? null,
+          packageHeightIn: input.packageHeightIn ?? null,
+          packageType: input.packageType ?? null,
+          isFragile: input.isFragile ?? false,
+          isPerishable: input.isPerishable ?? false,
+          needsRefrigeration: input.needsRefrigeration ?? false,
+          ...free.data,
           imageUrl: input.images[0],
           images: input.images,
         },
       }),
     );
+    if (free.enabled) {
+      await recordAuditEvent(req, { action: 'product.free_shipping_enabled', targetType: 'shop_product', targetId: product.id, metadata: { policyVersion: FREE_SHIPPING_POLICY_VERSION, shopId: shop.id } });
+    }
 
     res.status(201).json(product);
   } catch (err) {
@@ -190,7 +204,7 @@ async function assertOwnsProduct(productId: string, userId: string, isAdmin: boo
   return product;
 }
 
-const updateProductSchema = z.object({
+const updateProductSchema = productShippingSchema.merge(productFreeShippingSchema).extend({
   title: z.string().min(1).optional(),
   description: z.string().nullable().optional(),
   category: z.string().min(1).optional(),
@@ -198,7 +212,6 @@ const updateProductSchema = z.object({
   discountPercent: z.number().int().min(0).max(90).optional(),
   isFeatured: z.boolean().optional(),
   stockQuantity: z.number().int().min(0).optional(),
-  weightLb: z.number().min(0).max(10_000).nullable().optional(),
   images: z.array(imageUrlSchema).min(1).optional(),
   isActive: z.boolean().optional(),
 });
@@ -207,14 +220,18 @@ const updateProductSchema = z.object({
 // both, mirroring warehouse.routes.ts's PATCH /products/:id.
 shopRouter.patch('/products/:id', requireAuth, requireRole(UserRole.STORE, UserRole.ADMIN), async (req, res, next) => {
   try {
-    const { images, ...rest } = updateProductSchema.parse(req.body);
+    const { images, offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion, ...rest } = updateProductSchema.parse(req.body);
     const product = await assertOwnsProduct(String(req.params.id), req.user!.sub, req.user!.role === UserRole.ADMIN);
+    const free = freeShippingProductData({ offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion }, product, req.user!.sub);
 
     // imageUrl always mirrors images[0] — see schema.prisma comment.
     const updated = await prisma.shopProduct.update({
       where: { id: product.id },
-      data: { ...rest, ...(images ? { images, imageUrl: images[0] } : {}) },
+      data: { ...rest, ...free.data, ...(images ? { images, imageUrl: images[0] } : {}) },
     });
+    if (free.enabled) {
+      await recordAuditEvent(req, { action: 'product.free_shipping_enabled', targetType: 'shop_product', targetId: product.id, metadata: { policyVersion: FREE_SHIPPING_POLICY_VERSION, shopId: product.shopId } });
+    }
     res.json(updated);
   } catch (err) {
     next(err);

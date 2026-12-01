@@ -6,6 +6,7 @@ import { userRoom } from '../../lib/sessions.js';
 import { logTrackingEvent } from '../../lib/tracking.js';
 import { resolveWarehouseAccess } from '../../lib/warehouseAccess.js';
 import { isEligibleDriver } from '../../lib/driverEligibility.js';
+import { driverFitProblem, needsOfOrder } from '../../lib/vehicleCapacity.js';
 
 const JOB_OFFER_TTL_SECONDS = 30;
 
@@ -109,8 +110,14 @@ export function registerDispatchGateway(io: Server) {
         // order was actually offered to, while that offer is still open (the
         // Redis set expires with it). Without them any logged-in socket that
         // knew an order id could make itself that order's driver.
+        const order = await prisma.order.findUnique({ where: { id: orderId } });
         const allowed =
-          (await isEligibleDriver(user)) && (await redis.sismember(offeredDriversKey(orderId), user.sub)) === 1;
+          !!order &&
+          (await isEligibleDriver(user)) &&
+          (await redis.sismember(offeredDriversKey(orderId), user.sub)) === 1 &&
+          // The offer only went to vehicles that fit, but the driver may have
+          // changed their vehicle since.
+          (await driverFitProblem(user.sub, needsOfOrder(order))) === null;
         if (!allowed) {
           console.warn(`[dispatch] denied job claim: user=${user.sub} role=${user.role} order=${orderId}`);
           socket.emit('JOB_OFFER_EXPIRED', { orderId });
@@ -188,12 +195,12 @@ export async function claimJobForDriver(
  * nearest-first by the caller's query, though that ordering no longer
  * matters for who "wins" — it's a broadcast, not a queue.
  */
-export async function offerJobToDrivers(io: Server, orderId: string, driverIds: string[]) {
+export async function offerJobToDrivers(io: Server, orderId: string, driverIds: string[], { express = false }: { express?: boolean } = {}) {
   if (driverIds.length === 0) return;
   const offeredKey = offeredDriversKey(orderId);
   await redis.sadd(offeredKey, ...driverIds);
   await redis.expire(offeredKey, JOB_OFFER_TTL_SECONDS);
   for (const driverId of driverIds) {
-    io.to(`driver_${driverId}`).emit('JOB_OFFER', { orderId, expiresInSeconds: JOB_OFFER_TTL_SECONDS });
+    io.to(`driver_${driverId}`).emit('JOB_OFFER', { orderId, expiresInSeconds: JOB_OFFER_TTL_SECONDS, express });
   }
 }
