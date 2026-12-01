@@ -21,8 +21,9 @@ import {
   type DeliverySettings,
 } from '../../lib/deliveryOptions.js';
 import { effectiveFeeStructure, getIsleDashPricing, platformCommissionRate } from '../../lib/platformSettings.js';
-import { pricingToJsonWithMiles, splitIsleDashFee, type IsleDashPricing } from '../../lib/isleDashPricing.js';
-import { unitWeight, type ProductShippingDetails } from '../../lib/productShipping.js';
+import { breakdownToJson, pricingToJson, pricingToJsonWithMiles, splitIsleDashFee, type IsleDashPricing, type IsleDashQuote, type PackageTraits } from '../../lib/isleDashPricing.js';
+import { combineTraits, lineTraits, unitWeight, type ProductShippingDetails } from '../../lib/productShipping.js';
+import { PARISHES, canonicalParish, nearestParish, type Parish } from '../../lib/parishes.js';
 import { CARD_FEE_PAID_BY, startCheckoutPayment } from '../payments/payments.service.js';
 import { requestOrigin } from '../payments/payments.routes.js';
 import { formatAddress, mapPinSchema } from '../../lib/customerAddress.js';
@@ -91,6 +92,8 @@ interface ResolvedLine {
   stockQuantity: number;
   /** The whole line's chargeable weight (unit × quantity, lib/productShipping.ts); products with none count as 0. */
   weightLb: Decimal;
+  /** What the line brings to IsleDash surcharges. */
+  traits: PackageTraits;
   stock: { table: 'master_products' | 'shop_products'; id: string };
   goodsTotalJmd: Decimal;
   wholesaleTotalJmd: Decimal;
@@ -126,6 +129,7 @@ async function resolveLine(db: Db, line: Line, pricing: VolumetricSettings): Pro
       seller: product.shop,
       stockQuantity: product.stockQuantity,
       weightLb: lineWeight(product, line.quantity, pricing),
+      traits: lineTraits(product, pricing),
       stock: { table: 'shop_products', id: product.id },
       goodsTotalJmd: itemTotal.plus(platformCommissionJmd),
       wholesaleTotalJmd: new Decimal(0),
@@ -163,6 +167,7 @@ async function resolveLine(db: Db, line: Line, pricing: VolumetricSettings): Pro
     seller: warehouse,
     stockQuantity: listing.masterProduct.stockQuantity,
     weightLb: lineWeight(listing.masterProduct, line.quantity, pricing),
+    traits: lineTraits(listing.masterProduct, pricing),
     stock: { table: 'master_products', id: listing.masterProductId },
     goodsTotalJmd: price.retailTotalJmd,
     wholesaleTotalJmd: price.wholesaleTotalJmd,
@@ -187,6 +192,37 @@ const unitsOf = (lines: ResolvedLine[]) => lines.reduce((sum, l) => sum + l.line
 
 const weightOf = (lines: ResolvedLine[]) => sum(lines.map((l) => l.weightLb));
 
+const traitsOf = (lines: ResolvedLine[]) => combineTraits(lines.map((l) => l.traits));
+
+// The buyer's parish, for IsleDash's parish zones. Most specific first: the
+// parish the customer chose at checkout, then the parish nearest their map
+// pin (rough near borders; older apps don't send a parish). Null: unknown,
+// so no parish rate, rural surcharge or unserved-parish check applies.
+const deliveryParishSchema = z.preprocess(
+  (v) => (typeof v === 'string' ? (canonicalParish(v) ?? v) : v),
+  z.enum(PARISHES as unknown as [Parish, ...Parish[]]).nullish(),
+);
+
+function resolveDeliveryParish(chosen: Parish | null | undefined, pin: { latitude: number; longitude: number } | null): Parish | null {
+  return chosen ?? (pin ? nearestParish(pin) : null);
+}
+
+/** Everything that went into an IsleDash order's price, kept on the order. */
+function isleDashSnapshot(pricing: IsleDashPricing, quote: IsleDashQuote, units: number, sellerFeeJmd: Decimal, orderFeeJmd: Decimal) {
+  if (!quote.available) return null;
+  return {
+    pricing: pricingToJson(pricing),
+    route: { fromParish: quote.route.fromParish, toParish: quote.route.toParish },
+    distanceKm: quote.distanceKm?.toFixed(1) ?? null,
+    weightLb: quote.weightLb.toFixed(2),
+    breakdown: breakdownToJson(quote.breakdown),
+    // The seller's whole delivery (one fee across its items) and this order's part of it.
+    units,
+    sellerFeeJmd: sellerFeeJmd.toFixed(2),
+    orderFeeJmd: orderFeeJmd.toFixed(2),
+  };
+}
+
 // Row-lock the product so two concurrent checkouts can't both pass the
 // stock check and oversell the last unit.
 async function reserveStock(tx: Prisma.TransactionClient, { table, id }: ResolvedLine['stock'], quantity: number) {
@@ -206,6 +242,8 @@ const checkoutSchema = z
     // Leave both out to deliver to the customer's saved address.
     deliveryAddress: z.string().trim().min(1).max(500).optional(),
     deliveryLocation: mapPinSchema.nullish(),
+    // The delivery address's parish, for IsleDash's parish zones.
+    deliveryParish: deliveryParishSchema,
   });
 type CheckoutInput = z.infer<typeof checkoutSchema>;
 
@@ -229,13 +267,16 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
   // No address given: deliver to the saved one, with its map pin.
   let deliveryAddress = input.deliveryAddress;
   let pin = input.deliveryLocation ?? null;
+  let chosenParish = input.deliveryParish ?? null;
   if (!deliveryAddress) {
     const saved = await prisma.customerAddress.findUnique({ where: { userId: customerId } });
     if (saved) {
       deliveryAddress = formatAddress(saved);
       pin = saved.latitude !== null && saved.longitude !== null ? { latitude: Number(saved.latitude), longitude: Number(saved.longitude) } : null;
+      chosenParish = canonicalParish(saved.parish);
     }
   }
+  const toParish = resolveDeliveryParish(chosenParish, pin);
 
   return prisma.$transaction(async (tx) => {
     const isleDashPricing = await getIsleDashPricing(tx);
@@ -255,12 +296,13 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
     for (const [sellerKey, sellerLines] of groupBySeller(resolved)) {
       const method = input.deliveryMethods[sellerKey];
       if (!method) throw new HttpError(400, `Choose how you want to get the items from ${sellerLines[0].sellerName}`);
-      const isleDash = isleDashQuoteFor(sellerLines[0].seller, isleDashPricing, pin, weightOf(sellerLines));
+      const isleDash = isleDashQuoteFor(sellerLines[0].seller, isleDashPricing, pin, weightOf(sellerLines), toParish, traitsOf(sellerLines));
       const rate = requireRate(sellerLines[0].seller, method, isleDash);
       if (method !== 'PICKUP' && !deliveryAddress) throw new HttpError(400, 'Enter a delivery address');
 
       // This seller's shipping, unit by unit in cart order, then summed per order.
       const unitFees = perItemFees(rate, unitsOf(sellerLines));
+      const sellerFee = sum(unitFees);
       const checkoutGroupId = randomUUID();
 
       for (const lines of groupBy(sellerLines, (l) => l.orderKey).values()) {
@@ -296,6 +338,8 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
             deliveryLongitude: method === 'PICKUP' || !pin ? null : pin.longitude.toFixed(6),
             deliveryDistanceKm: method === 'ISLEDASH' && isleDash.distanceKm ? isleDash.distanceKm.toFixed(2) : null,
             deliveryWeightLb: method === 'ISLEDASH' ? weightOf(lines).toFixed(2) : null,
+            deliveryParish: method === 'PICKUP' ? null : toParish,
+            isleDashQuote: method === 'ISLEDASH' ? (isleDashSnapshot(isleDashPricing, isleDash, unitsOf(sellerLines), sellerFee, fee) ?? Prisma.DbNull) : Prisma.DbNull,
             checkoutGroupId,
             items: {
               create: lines.map((l) => ({
@@ -352,6 +396,7 @@ const quoteSchema = z.object({
   // Where it's going, to price IsleDash by distance — the same pin checkout
   // will send. Left out: IsleDash is quoted at the fallback fee.
   deliveryLocation: mapPinSchema.nullish(),
+  deliveryParish: deliveryParishSchema,
 });
 
 // The cart's view of itself, priced by the server: what each line costs
@@ -361,7 +406,8 @@ const quoteSchema = z.object({
 // Public, like the marketplace — a guest can build a cart.
 ordersRouter.post('/quote', async (req, res, next) => {
   try {
-    const { items, deliveryLocation } = quoteSchema.parse(req.body);
+    const { items, deliveryLocation, deliveryParish } = quoteSchema.parse(req.body);
+    const toParish = resolveDeliveryParish(deliveryParish, deliveryLocation ?? null);
     const isleDashPricing = await getIsleDashPricing();
     const resolved = await Promise.all(items.map((line) => resolveLine(prisma, line, isleDashPricing)));
 
@@ -382,7 +428,7 @@ ordersRouter.post('/quote', async (req, res, next) => {
     const sellers = [...groupBySeller(resolved.filter((r): r is ResolvedLine => r !== null))].map(([key, group]) => {
       const sellerAvailable = available.filter((r) => r.sellerKey === key);
       const units = unitsOf(sellerAvailable);
-      const isleDash = isleDashQuoteFor(group[0].seller, isleDashPricing, deliveryLocation ?? null, weightOf(sellerAvailable));
+      const isleDash = isleDashQuoteFor(group[0].seller, isleDashPricing, deliveryLocation ?? null, weightOf(sellerAvailable), toParish, traitsOf(sellerAvailable));
       return {
         key,
         name: group[0].sellerName,
@@ -394,7 +440,7 @@ ordersRouter.post('/quote', async (req, res, next) => {
 
     // Who pays WiPay's card fee (WIPAY_FEE_STRUCTURE) — the cart says so
     // before the customer leaves for WiPay, where any fee is added.
-    res.json({ items: lines, sellers, cardFeePaidBy: CARD_FEE_PAID_BY[await effectiveFeeStructure()] });
+    res.json({ items: lines, sellers, deliveryParish: toParish, cardFeePaidBy: CARD_FEE_PAID_BY[await effectiveFeeStructure()] });
   } catch (err) {
     next(err);
   }
@@ -422,11 +468,12 @@ const singleCheckoutSchema = lineSchema
     // Leave out to deliver to the customer's saved address.
     deliveryAddress: z.string().trim().min(1).max(500).optional(),
     deliveryLocation: mapPinSchema.nullish(),
+    deliveryParish: deliveryParishSchema,
   });
 
 ordersRouter.post('/', requireAuth, requireRole(UserRole.CUSTOMER, UserRole.ADMIN), async (req, res, next) => {
   try {
-    const { deliveryMethod, deliveryAddress, deliveryLocation, ...line } = singleCheckoutSchema.parse(req.body);
+    const { deliveryMethod, deliveryAddress, deliveryLocation, deliveryParish, ...line } = singleCheckoutSchema.parse(req.body);
     const resolved = await resolveLine(prisma, line, await getIsleDashPricing());
     if (!resolved) throw new HttpError(404, line.kind === 'STORE' ? 'Product not found or inactive' : 'Listing not found or inactive');
 
@@ -435,6 +482,7 @@ ordersRouter.post('/', requireAuth, requireRole(UserRole.CUSTOMER, UserRole.ADMI
       deliveryMethods: { [resolved.sellerKey]: deliveryMethod },
       deliveryAddress,
       deliveryLocation,
+      deliveryParish,
     });
     const payment = await paymentFor(req, [order.id]);
     res.status(201).json({ ...order, checkoutUrl: payment?.checkoutUrl ?? null, paymentId: payment?.id ?? null });

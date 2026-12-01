@@ -895,6 +895,12 @@ model Order {
   // IsleVendor's share of an IsleDash fee. The customer paid driverFeeJmd +
   // this; the driver gets driverFeeJmd on delivery (ledger.service.ts).
   isleDashCommissionJmd   Decimal               @default(0) @map("isledash_commission_jmd") @db.Decimal(12, 2)
+  // The parish IsleDash priced the delivery to (see lib/parishes.ts's
+  // deliveryParish for how it's worked out), and the full IsleDash price
+  // calculation at checkout — the rates and every charge — so later rate
+  // changes can't alter what an order was charged or why.
+  deliveryParish          String?               @map("delivery_parish")
+  isleDashQuote           Json?                 @map("isledash_quote")
   status                  OrderStatus           @default(AWAITING_PAYMENT)
   deliveryAddress         String                @map("delivery_address")
   proofOfDeliveryImageUrl String?               @map("proof_of_delivery_image_url")
@@ -1265,56 +1271,66 @@ model AuditEvent {
 // "default" (see lib/platformSettings.ts, which falls back to the same
 // defaults if it's ever missing).
 model PlatformSetting {
-  id                         String   @id
+  id                                String   @id
   // IsleDash delivery, priced by distance (see lib/isleDashPricing.ts): the
   // base fee covers the first includedMiles, then perMile for each mile
   // after, kept between the min and max fee. Each further item from the same
   // seller in one checkout costs extraItemPercent of that. Without both map
   // pins the fee is fallbackFee. Miles are straight-line plus
   // roadAdjustPercent, for roads that don't run straight.
-  isleDashBaseFeeJmd         Decimal  @default(300) @map("isledash_base_fee_jmd") @db.Decimal(12, 2)
-  isleDashExtraItemPercent   Int      @default(50) @map("isledash_extra_item_percent")
-  isleDashIncludedMiles      Decimal  @default(0) @map("isledash_included_miles") @db.Decimal(6, 2)
-  isleDashPerMileJmd         Decimal  @default(0) @map("isledash_per_mile_jmd") @db.Decimal(12, 2)
-  isleDashMinFeeJmd          Decimal  @default(0) @map("isledash_min_fee_jmd") @db.Decimal(12, 2)
+  isleDashBaseFeeJmd                Decimal  @default(300) @map("isledash_base_fee_jmd") @db.Decimal(12, 2)
+  isleDashExtraItemPercent          Int      @default(50) @map("isledash_extra_item_percent")
+  isleDashIncludedMiles             Decimal  @default(0) @map("isledash_included_miles") @db.Decimal(6, 2)
+  isleDashPerMileJmd                Decimal  @default(0) @map("isledash_per_mile_jmd") @db.Decimal(12, 2)
+  isleDashMinFeeJmd                 Decimal  @default(0) @map("isledash_min_fee_jmd") @db.Decimal(12, 2)
   // Null: no cap.
-  isleDashMaxFeeJmd          Decimal? @map("isledash_max_fee_jmd") @db.Decimal(12, 2)
+  isleDashMaxFeeJmd                 Decimal? @map("isledash_max_fee_jmd") @db.Decimal(12, 2)
   // Null: no limit. Further than this, IsleDash isn't offered.
-  isleDashMaxMiles           Decimal? @map("isledash_max_miles") @db.Decimal(6, 2)
-  isleDashFallbackFeeJmd     Decimal  @default(300) @map("isledash_fallback_fee_jmd") @db.Decimal(12, 2)
-  isleDashRoadAdjustPercent  Int      @default(30) @map("isledash_road_adjust_percent")
+  isleDashMaxMiles                  Decimal? @map("isledash_max_miles") @db.Decimal(6, 2)
+  isleDashFallbackFeeJmd            Decimal  @default(300) @map("isledash_fallback_fee_jmd") @db.Decimal(12, 2)
+  isleDashRoadAdjustPercent         Int      @default(30) @map("isledash_road_adjust_percent")
   // Weight: everything one seller sends in a delivery, weighed together.
   // Each pound over includedWeight adds perPound to the fee; when perPound
   // is set it replaces the extra-item charge. Heavier than maxWeight (null:
   // no limit), IsleDash isn't offered.
-  isleDashIncludedWeightLb   Decimal  @default(0) @map("isledash_included_weight_lb") @db.Decimal(7, 2)
-  isleDashPerPoundJmd        Decimal  @default(0) @map("isledash_per_pound_jmd") @db.Decimal(12, 2)
-  isleDashMaxWeightLb        Decimal? @map("isledash_max_weight_lb") @db.Decimal(7, 2)
+  isleDashIncludedWeightLb          Decimal  @default(0) @map("isledash_included_weight_lb") @db.Decimal(7, 2)
+  isleDashPerPoundJmd               Decimal  @default(0) @map("isledash_per_pound_jmd") @db.Decimal(12, 2)
+  isleDashMaxWeightLb               Decimal? @map("isledash_max_weight_lb") @db.Decimal(7, 2)
   // Distance in km. The *Miles columns above are no longer read; they stay
   // so a backend from before the switch keeps working during a deploy.
-  isleDashIncludedKm         Decimal  @default(0) @map("isledash_included_km") @db.Decimal(6, 2)
-  isleDashPerKmJmd           Decimal  @default(0) @map("isledash_per_km_jmd") @db.Decimal(12, 2)
-  isleDashMaxKm              Decimal? @map("isledash_max_km") @db.Decimal(6, 2)
-  isleDashVolumetricEnabled  Boolean  @default(false) @map("isledash_volumetric_enabled")
-  isleDashVolumetricDivisor  Decimal  @default(139) @map("isledash_volumetric_divisor") @db.Decimal(7, 2)
+  isleDashIncludedKm                Decimal  @default(0) @map("isledash_included_km") @db.Decimal(6, 2)
+  isleDashPerKmJmd                  Decimal  @default(0) @map("isledash_per_km_jmd") @db.Decimal(12, 2)
+  isleDashMaxKm                     Decimal? @map("isledash_max_km") @db.Decimal(6, 2)
+  isleDashVolumetricEnabled         Boolean  @default(false) @map("isledash_volumetric_enabled")
+  isleDashVolumetricDivisor         Decimal  @default(139) @map("isledash_volumetric_divisor") @db.Decimal(7, 2)
   // The driver's share of each IsleDash fee; IsleVendor keeps the rest.
-  isleDashDriverSharePercent Int      @default(100) @map("isledash_driver_share_percent")
+  isleDashDriverSharePercent        Int      @default(100) @map("isledash_driver_share_percent")
+  // Surcharges, each charged once per delivery when it applies (lib/isleDashPricing.ts).
+  // A threshold left null switches its surcharge off.
+  isleDashFragileSurchargeJmd       Decimal  @default(0) @map("isledash_fragile_surcharge_jmd") @db.Decimal(12, 2)
+  isleDashRefrigerationSurchargeJmd Decimal  @default(0) @map("isledash_refrigeration_surcharge_jmd") @db.Decimal(12, 2)
+  isleDashOversizedSurchargeJmd     Decimal  @default(0) @map("isledash_oversized_surcharge_jmd") @db.Decimal(12, 2)
+  isleDashOversizedSideIn           Decimal? @map("isledash_oversized_side_in") @db.Decimal(7, 2)
+  isleDashHeavySurchargeJmd         Decimal  @default(0) @map("isledash_heavy_surcharge_jmd") @db.Decimal(12, 2)
+  isleDashHeavyPackageLb            Decimal? @map("isledash_heavy_package_lb") @db.Decimal(7, 2)
+  isleDashRuralSurchargeJmd         Decimal  @default(0) @map("isledash_rural_surcharge_jmd") @db.Decimal(12, 2)
+  isleDashFuelSurchargePercent      Decimal  @default(0) @map("isledash_fuel_surcharge_percent") @db.Decimal(5, 2)
   // How long a withdrawal usually takes to reach the owner's bank once
   // requested, in business days. Payouts are sent by hand (see the admin
   // Payouts queue), so this is IsleVendor's own promise, not a provider's.
-  payoutMinBusinessDays      Int      @default(2) @map("payout_min_business_days")
-  payoutMaxBusinessDays      Int      @default(5) @map("payout_max_business_days")
+  payoutMinBusinessDays             Int      @default(2) @map("payout_min_business_days")
+  payoutMaxBusinessDays             Int      @default(5) @map("payout_max_business_days")
   // IsleVendor Pay switches an admin can flip without a deploy. Each only
   // narrows its environment switch (ENABLE_WIPAY_WEBHOOKS,
   // ENABLE_AUTOMATED_PAYOUTS); neither can turn on what the deploy has off.
-  paymentsEnabled            Boolean  @default(true) @map("payments_enabled")
-  automatedPayoutsEnabled    Boolean  @default(false) @map("automated_payouts_enabled")
+  paymentsEnabled                   Boolean  @default(true) @map("payments_enabled")
+  automatedPayoutsEnabled           Boolean  @default(false) @map("automated_payouts_enabled")
   // Who pays WiPay's card fee; null = WIPAY_FEE_STRUCTURE from the environment.
-  wipayFeeStructure          String?  @map("wipay_fee_structure")
+  wipayFeeStructure                 String?  @map("wipay_fee_structure")
   // IsleVendor's commission on every item sold, % of the seller's price.
-  platformCommissionPercent  Decimal  @default(5) @map("platform_commission_percent") @db.Decimal(5, 2)
-  updatedAt                  DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
-  updatedBy                  String?  @map("updated_by") @db.Uuid
+  platformCommissionPercent         Decimal  @default(5) @map("platform_commission_percent") @db.Decimal(5, 2)
+  updatedAt                         DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+  updatedBy                         String?  @map("updated_by") @db.Uuid
 
   @@map("platform_settings")
 }
@@ -1454,4 +1470,30 @@ model CheckoutPayment {
 
   @@index([customerId, createdAt])
   @@map("checkout_payments")
+}
+
+// IsleDash zones (Admin → Settings → Shipping → Parishes). One row per
+// parish the admin has changed; a parish with no row is not rural and is
+// served.
+model IsleDashParish {
+  parish            String   @id
+  isRural           Boolean  @default(false) @map("is_rural")
+  isleDashAvailable Boolean  @default(true) @map("isledash_available")
+  updatedAt         DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("isledash_parishes")
+}
+
+// A fixed IsleDash fee between two parishes, either way round (stored with
+// parishA <= parishB). Replaces the distance fee — and the distance limit —
+// for that trip; weight and surcharges still apply.
+model IsleDashParishRate {
+  id        String   @id @default(uuid()) @db.Uuid
+  parishA   String   @map("parish_a")
+  parishB   String   @map("parish_b")
+  feeJmd    Decimal  @map("fee_jmd") @db.Decimal(12, 2)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@unique([parishA, parishB])
+  @@map("isledash_parish_rates")
 }

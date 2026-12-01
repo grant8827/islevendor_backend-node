@@ -1,6 +1,6 @@
 import { Decimal } from 'decimal.js';
 import { z } from 'zod';
-import type { IsleDashPricing } from './isleDashPricing.js';
+import { NO_TRAITS, type IsleDashPricing, type PackageTraits } from './isleDashPricing.js';
 
 // A product's shipping details: weight, packaging and packed size, shared by
 // warehouse products (MasterProduct) and shop products (ShopProduct).
@@ -73,4 +73,31 @@ export function unitWeight(product: ProductShippingDetails, pricing: Pick<IsleDa
   const volumetricLb = l && w && h ? l.times(w).times(h).dividedBy(pricing.volumetricDivisor).toDecimalPlaces(2) : null;
   const chargeableLb = pricing.volumetricEnabled && volumetricLb ? Decimal.max(actualLb, volumetricLb) : actualLb;
   return { actualLb, volumetricLb, chargeableLb };
+}
+
+/** What one line (a product × quantity) brings to a delivery's surcharges (lib/isleDashPricing.ts). */
+export function lineTraits(
+  product: ProductShippingDetails & { isFragile?: boolean; needsRefrigeration?: boolean },
+  pricing: Pick<IsleDashPricing, 'volumetricEnabled' | 'volumetricDivisor'>,
+): PackageTraits {
+  const sides = [product.packageLengthIn, product.packageWidthIn, product.packageHeightIn].map(dec).filter((d): d is Decimal => d !== null);
+  return {
+    fragile: Boolean(product.isFragile),
+    refrigerated: Boolean(product.needsRefrigeration),
+    longestSideIn: sides.length ? Decimal.max(...sides) : null,
+    heaviestPackageLb: unitWeight(product, pricing).chargeableLb,
+  };
+}
+
+/** Every line's traits together: one delivery. */
+export function combineTraits(all: PackageTraits[]): PackageTraits {
+  return all.reduce<PackageTraits>(
+    (acc, t) => ({
+      fragile: acc.fragile || t.fragile,
+      refrigerated: acc.refrigerated || t.refrigerated,
+      longestSideIn: t.longestSideIn === null ? acc.longestSideIn : acc.longestSideIn === null ? t.longestSideIn : Decimal.max(acc.longestSideIn, t.longestSideIn),
+      heaviestPackageLb: Decimal.max(acc.heaviestPackageLb, t.heaviestPackageLb),
+    }),
+    NO_TRAITS,
+  );
 }

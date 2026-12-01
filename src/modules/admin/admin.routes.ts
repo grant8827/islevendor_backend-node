@@ -9,6 +9,7 @@ import { loadDocumentReferences, type ApplicantType } from '../../lib/kycDocumen
 import { recordAuditEvent } from '../../lib/audit.js';
 import { automatedPayoutsEnabled, getIsleDashPricing, getPayoutTiming, setIsleDashPricing, setPayoutTiming } from '../../lib/platformSettings.js';
 import { pricingToJson } from '../../lib/isleDashPricing.js';
+import { loadZones, setZones, zonesSchema, zonesToJson } from '../../lib/isleDashZones.js';
 import { approvePayout, checkWiPayPayout, settlePayout, submitPayoutToWiPay, withdrawPlatformBalance } from '../ledger/ledger.service.js';
 import { missingForAutomaticPayout, revealForPayout } from '../../lib/payoutAccounts.js';
 import { registerPayRoutes, FINANCIAL_AUDIT_FILTER } from './pay.routes.js';
@@ -523,6 +524,14 @@ const isleDashPricingSchema = z
     volumetricEnabled: z.boolean(),
     volumetricDivisor: z.number().min(1).max(10_000),
     driverSharePercent: z.number().int().min(0).max(100),
+    fragileSurchargeJmd: money,
+    refrigerationSurchargeJmd: money,
+    oversizedSurchargeJmd: money,
+    oversizedSideIn: z.number().positive().max(1_000).nullable(),
+    heavySurchargeJmd: money,
+    heavyPackageLb: z.number().positive().max(10_000).nullable(),
+    ruralSurchargeJmd: money,
+    fuelSurchargePercent: z.number().min(0).max(100),
   })
   .partial()
   .strict();
@@ -550,6 +559,11 @@ adminRouter.put('/settings/isledash', async (req, res, next) => {
         maxFeeJmd: before.maxFeeJmd === null ? null : Number(before.maxFeeJmd),
         fallbackFeeJmd: Number(before.fallbackFeeJmd),
         perPoundJmd: Number(before.perPoundJmd),
+        fragileSurchargeJmd: Number(before.fragileSurchargeJmd),
+        refrigerationSurchargeJmd: Number(before.refrigerationSurchargeJmd),
+        oversizedSurchargeJmd: Number(before.oversizedSurchargeJmd),
+        heavySurchargeJmd: Number(before.heavySurchargeJmd),
+        ruralSurchargeJmd: Number(before.ruralSurchargeJmd),
         ...changes,
       });
       await setIsleDashPricing(input, req.user!.sub, tx);
@@ -562,6 +576,37 @@ adminRouter.put('/settings/isledash', async (req, res, next) => {
           targetId: 'default',
           metadata: { before, after },
         },
+        tx,
+      );
+      return after;
+    });
+    res.json(saved);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// IsleDash parish zones: rural and unserved parishes, and fixed fees
+// between parishes (lib/isleDashZones.ts). PUT replaces them all. Audited
+// with before and after.
+adminRouter.get('/settings/isledash/zones', async (_req, res, next) => {
+  try {
+    res.json(zonesToJson(await loadZones()));
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.put('/settings/isledash/zones', async (req, res, next) => {
+  try {
+    const input = zonesSchema.parse(req.body);
+    const saved = await prisma.$transaction(async (tx) => {
+      const before = zonesToJson(await loadZones(tx));
+      await setZones(input, tx);
+      const after = zonesToJson(await loadZones(tx));
+      await recordAuditEvent(
+        req,
+        { action: 'settings.isledash_zones_changed', targetType: 'platform_settings', targetId: 'default', metadata: { before, after } },
         tx,
       );
       return after;

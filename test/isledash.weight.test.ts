@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Decimal } from 'decimal.js';
 import { api, createShop, createUser, prisma, startServer, type TestServer, type TestUser } from './helpers.js';
-import { isleDashQuote, weightFee, type IsleDashPricing } from '../src/lib/isleDashPricing.js';
+import { isleDashQuote, weightFee, type IsleDashPricing, NO_ZONES } from '../src/lib/isleDashPricing.js';
 
 const pricing: IsleDashPricing = {
   baseFeeJmd: new Decimal(300),
@@ -21,6 +21,15 @@ const pricing: IsleDashPricing = {
   volumetricEnabled: false,
   volumetricDivisor: new Decimal(139),
   driverSharePercent: 100,
+  fragileSurchargeJmd: new Decimal(0),
+  refrigerationSurchargeJmd: new Decimal(0),
+  oversizedSurchargeJmd: new Decimal(0),
+  oversizedSideIn: null,
+  heavySurchargeJmd: new Decimal(0),
+  heavyPackageLb: null,
+  ruralSurchargeJmd: new Decimal(0),
+  fuelSurchargePercent: new Decimal(0),
+  zones: NO_ZONES,
 };
 const lb = (n: number) => new Decimal(n);
 

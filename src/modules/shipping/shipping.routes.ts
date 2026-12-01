@@ -7,10 +7,10 @@ import { requireAuth } from '../../middleware/auth.js';
 import { HttpError } from '../../middleware/errorHandler.js';
 import { assertWarehouseAccess } from '../../lib/warehouseAccess.js';
 import { getIsleDashPricing } from '../../lib/platformSettings.js';
-import { isleDashQuote, sellerPin, splitIsleDashFee, type MapPin } from '../../lib/isleDashPricing.js';
+import { breakdownToJson, isleDashQuote, sellerPin, splitIsleDashFee, type MapPin } from '../../lib/isleDashPricing.js';
 import { perItemFees, shippingTotal } from '../../lib/deliveryOptions.js';
-import { PARISHES, PARISH_COORDS } from '../../lib/parishes.js';
-import { productShippingSchema, unitWeight } from '../../lib/productShipping.js';
+import { PARISHES, PARISH_COORDS, canonicalParish, type Parish } from '../../lib/parishes.js';
+import { lineTraits, productShippingSchema, unitWeight } from '../../lib/productShipping.js';
 
 export const shippingRouter = Router();
 
@@ -24,15 +24,15 @@ const previewSchema = productShippingSchema.extend({
   priceJmd: z.number().positive().optional(),
 });
 
-async function originPin(from: z.infer<typeof previewSchema>['from'], user: NonNullable<Express.Request['user']>): Promise<MapPin | null> {
+async function origin(from: z.infer<typeof previewSchema>['from'], user: NonNullable<Express.Request['user']>): Promise<{ pin: MapPin | null; parish: Parish | null }> {
   if (from.kind === 'warehouse') {
     const { warehouse } = await assertWarehouseAccess(from.id, user);
-    return sellerPin(warehouse);
+    return { pin: sellerPin(warehouse), parish: canonicalParish(warehouse.parish) };
   }
   const shop = await prisma.shop.findUnique({ where: { id: from.id } });
   if (!shop) throw new HttpError(404, 'Shop not found');
   if (shop.userId !== user.sub && user.role !== UserRole.ADMIN) throw new HttpError(403, 'You do not own this shop');
-  return sellerPin(shop);
+  return { pin: sellerPin(shop), parish: canonicalParish(shop.parish) };
 }
 
 const lb = (d: Decimal) => d.toDecimalPlaces(2).toString();
@@ -45,13 +45,13 @@ shippingRouter.post('/preview', requireAuth, async (req, res, next) => {
   try {
     const input = previewSchema.parse(req.body);
     const pricing = await getIsleDashPricing();
-    const from = await originPin(input.from, req.user!);
+    const { pin: from, parish: fromParish } = await origin(input.from, req.user!);
     const centre = PARISH_COORDS[input.destinationParish];
     const to = { latitude: centre.lat, longitude: centre.lng };
 
     const weights = unitWeight(input, pricing);
     const totalLb = weights.chargeableLb.times(input.quantity);
-    const quote = isleDashQuote(pricing, from, to, totalLb);
+    const quote = isleDashQuote(pricing, from, to, totalLb, { fromParish, toParish: input.destinationParish }, lineTraits(input, pricing));
 
     const warnings: string[] = [];
     if (!input.weightLb) warnings.push('Add the product weight — without it IsleDash prices this item as weighing nothing.');
@@ -82,6 +82,7 @@ shippingRouter.post('/preview', requireAuth, async (req, res, next) => {
       feeJmd: feeJmd.toFixed(2),
       firstItemFeeJmd: perItemFees(quote.rate, 1)[0].toFixed(2),
       weightFeeJmd: quote.weightFeeJmd.toFixed(2),
+      breakdown: breakdownToJson(quote.breakdown),
       driverJmd: split.driverJmd.toFixed(2),
       platformJmd: split.platformJmd.toFixed(2),
       warnings,

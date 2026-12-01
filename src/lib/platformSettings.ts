@@ -1,7 +1,8 @@
 import { Decimal } from 'decimal.js';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { prisma } from './prisma.js';
-import type { IsleDashPricing } from './isleDashPricing.js';
+import { NO_ZONES, type IsleDashPricing } from './isleDashPricing.js';
+import { loadZones } from './isleDashZones.js';
 import { env } from '../env.js';
 
 const SETTINGS_ID = 'default';
@@ -24,14 +25,23 @@ const DEFAULT_ISLEDASH_PRICING: IsleDashPricing = {
   volumetricEnabled: false,
   volumetricDivisor: new Decimal(139),
   driverSharePercent: 100,
+  fragileSurchargeJmd: new Decimal(0),
+  refrigerationSurchargeJmd: new Decimal(0),
+  oversizedSurchargeJmd: new Decimal(0),
+  oversizedSideIn: null,
+  heavySurchargeJmd: new Decimal(0),
+  heavyPackageLb: null,
+  ruralSurchargeJmd: new Decimal(0),
+  fuelSurchargePercent: new Decimal(0),
+  zones: NO_ZONES,
 };
 
 const dec = (v: Prisma.Decimal) => new Decimal(v.toString());
 
 /** IsleVendor's IsleDash delivery pricing, as set in Admin → Settings → Shipping. */
 export async function getIsleDashPricing(db: PrismaClient | Prisma.TransactionClient = prisma): Promise<IsleDashPricing> {
-  const row = await db.platformSetting.findUnique({ where: { id: SETTINGS_ID } });
-  if (!row) return DEFAULT_ISLEDASH_PRICING;
+  const [row, zones] = await Promise.all([db.platformSetting.findUnique({ where: { id: SETTINGS_ID } }), loadZones(db)]);
+  if (!row) return { ...DEFAULT_ISLEDASH_PRICING, zones };
   return {
     baseFeeJmd: dec(row.isleDashBaseFeeJmd),
     includedKm: dec(row.isleDashIncludedKm),
@@ -48,6 +58,15 @@ export async function getIsleDashPricing(db: PrismaClient | Prisma.TransactionCl
     volumetricEnabled: row.isleDashVolumetricEnabled,
     volumetricDivisor: dec(row.isleDashVolumetricDivisor),
     driverSharePercent: row.isleDashDriverSharePercent,
+    fragileSurchargeJmd: dec(row.isleDashFragileSurchargeJmd),
+    refrigerationSurchargeJmd: dec(row.isleDashRefrigerationSurchargeJmd),
+    oversizedSurchargeJmd: dec(row.isleDashOversizedSurchargeJmd),
+    oversizedSideIn: row.isleDashOversizedSideIn === null ? null : dec(row.isleDashOversizedSideIn),
+    heavySurchargeJmd: dec(row.isleDashHeavySurchargeJmd),
+    heavyPackageLb: row.isleDashHeavyPackageLb === null ? null : dec(row.isleDashHeavyPackageLb),
+    ruralSurchargeJmd: dec(row.isleDashRuralSurchargeJmd),
+    fuelSurchargePercent: dec(row.isleDashFuelSurchargePercent),
+    zones,
   };
 }
 
@@ -67,6 +86,14 @@ export interface IsleDashPricingInput {
   volumetricEnabled: boolean;
   volumetricDivisor: number;
   driverSharePercent: number;
+  fragileSurchargeJmd: number;
+  refrigerationSurchargeJmd: number;
+  oversizedSurchargeJmd: number;
+  oversizedSideIn: number | null;
+  heavySurchargeJmd: number;
+  heavyPackageLb: number | null;
+  ruralSurchargeJmd: number;
+  fuelSurchargePercent: number;
 }
 
 export async function setIsleDashPricing(p: IsleDashPricingInput, updatedBy: string, db: PrismaClient | Prisma.TransactionClient = prisma) {
@@ -86,6 +113,14 @@ export async function setIsleDashPricing(p: IsleDashPricingInput, updatedBy: str
     isleDashVolumetricEnabled: p.volumetricEnabled,
     isleDashVolumetricDivisor: p.volumetricDivisor,
     isleDashDriverSharePercent: p.driverSharePercent,
+    isleDashFragileSurchargeJmd: p.fragileSurchargeJmd,
+    isleDashRefrigerationSurchargeJmd: p.refrigerationSurchargeJmd,
+    isleDashOversizedSurchargeJmd: p.oversizedSurchargeJmd,
+    isleDashOversizedSideIn: p.oversizedSideIn,
+    isleDashHeavySurchargeJmd: p.heavySurchargeJmd,
+    isleDashHeavyPackageLb: p.heavyPackageLb,
+    isleDashRuralSurchargeJmd: p.ruralSurchargeJmd,
+    isleDashFuelSurchargePercent: p.fuelSurchargePercent,
     updatedBy,
   };
   return db.platformSetting.upsert({ where: { id: SETTINGS_ID }, create: { id: SETTINGS_ID, ...data }, update: data });

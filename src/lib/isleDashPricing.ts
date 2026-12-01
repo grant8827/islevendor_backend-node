@@ -1,5 +1,6 @@
 import { Decimal } from 'decimal.js';
 import type { ShippingRate } from './deliveryOptions.js';
+import type { Parish } from './parishes.js';
 
 // IsleDash delivery is priced by distance, at rates an IsleVendor admin sets
 // (Admin → Settings → Shipping; stored on PlatformSetting). The same rates
@@ -22,6 +23,17 @@ import type { ShippingRate } from './deliveryOptions.js';
 // perPound to the fee, after the min/max. When perPound is set it replaces
 // the extra-item charge, so a heavy order isn't charged twice. Heavier than
 // maxWeight, IsleDash isn't offered.
+//
+// Parish zones (lib/isleDashZones.ts): a fixed fee set between the seller's
+// parish and the buyer's replaces the distance fee (and the distance limit,
+// so islandwide trips can be priced flat). A parish IsleDash doesn't serve
+// isn't offered at all.
+//
+// Surcharges are added once per delivery, not per item: fragile,
+// refrigerated, oversized (any package's longest side over the limit), heavy
+// (any one package over the limit), and rural (the buyer's parish is marked
+// rural). Then fuel adds fuelSurchargePercent of the first item's fee plus
+// those surcharges. Every amount is rounded to the dollar.
 
 export interface IsleDashPricing {
   baseFeeJmd: Decimal;
@@ -45,6 +57,64 @@ export interface IsleDashPricing {
   volumetricDivisor: Decimal;
   /** The driver's share of each IsleDash fee, 0–100; IsleVendor keeps the rest. */
   driverSharePercent: number;
+  fragileSurchargeJmd: Decimal;
+  refrigerationSurchargeJmd: Decimal;
+  oversizedSurchargeJmd: Decimal;
+  /** null: no oversized surcharge. */
+  oversizedSideIn: Decimal | null;
+  heavySurchargeJmd: Decimal;
+  /** null: no heavy-package surcharge. */
+  heavyPackageLb: Decimal | null;
+  ruralSurchargeJmd: Decimal;
+  fuelSurchargePercent: Decimal;
+  zones: IsleDashZones;
+}
+
+/** The admin's parish settings: rural and unserved parishes, and fixed parish-to-parish fees. */
+export interface IsleDashZones {
+  rural: Set<Parish>;
+  unserved: Set<Parish>;
+  /** Keyed by zoneRateKey. */
+  rates: Map<string, Decimal>;
+}
+
+export const NO_ZONES: IsleDashZones = { rural: new Set(), unserved: new Set(), rates: new Map() };
+
+/** The key of the fixed fee between two parishes, the same either way round. */
+export const zoneRateKey = (a: Parish, b: Parish) => (a <= b ? `${a}|${b}` : `${b}|${a}`);
+
+/** What's in a delivery that can bring a surcharge, from every package in it. */
+export interface PackageTraits {
+  fragile: boolean;
+  refrigerated: boolean;
+  /** The longest side of any one package; null when none has dimensions. */
+  longestSideIn: Decimal | null;
+  /** The heaviest single package's chargeable weight. */
+  heaviestPackageLb: Decimal;
+}
+
+export const NO_TRAITS: PackageTraits = { fragile: false, refrigerated: false, longestSideIn: null, heaviestPackageLb: new Decimal(0) };
+
+/** Where a delivery runs between, by parish; either side null when unknown. */
+export interface QuoteRoute {
+  fromParish: Parish | null;
+  toParish: Parish | null;
+}
+
+export interface QuoteCharge {
+  key: 'fragile' | 'refrigerated' | 'oversized' | 'heavy' | 'rural' | 'fuel';
+  label: string;
+  amountJmd: Decimal;
+}
+
+/** How the first item's fee was reached. */
+export interface QuoteBreakdown {
+  /** distance: by km; parish_rate: the fixed fee between two parishes; fallback: a pin is missing. */
+  basis: 'distance' | 'parish_rate' | 'fallback';
+  baseJmd: Decimal;
+  weightJmd: Decimal;
+  /** Charged once per delivery, fuel last. */
+  charges: QuoteCharge[];
 }
 
 export interface MapPin {
@@ -62,8 +132,10 @@ export type IsleDashQuote =
       weightLb: Decimal;
       /** What the weight added to the fee. */
       weightFeeJmd: Decimal;
+      breakdown: QuoteBreakdown;
+      route: QuoteRoute;
     }
-  | { available: false; rate: null; distanceKm: Decimal | null; weightLb: Decimal; reason: string };
+  | { available: false; rate: null; distanceKm: Decimal | null; weightLb: Decimal; reason: string; route: QuoteRoute };
 
 const EARTH_RADIUS_KM = 6371.0088;
 export const KM_PER_MILE = 1.609344;
@@ -102,39 +174,73 @@ export const chargesByWeight = (pricing: IsleDashPricing) => pricing.perPoundJmd
 
 const lb = (d: Decimal) => d.toDecimalPlaces(1).toString();
 
+const dollars = (d: Decimal) => d.toDecimalPlaces(0, Decimal.ROUND_HALF_UP);
+
+/** The surcharges a delivery attracts, before fuel. */
+function surcharges(pricing: IsleDashPricing, traits: PackageTraits, route: QuoteRoute): QuoteCharge[] {
+  const charges: QuoteCharge[] = [];
+  const add = (key: QuoteCharge['key'], label: string, amount: Decimal, applies: boolean) => {
+    if (applies && amount.greaterThan(0)) charges.push({ key, label, amountJmd: dollars(amount) });
+  };
+  add('fragile', 'Fragile handling', pricing.fragileSurchargeJmd, traits.fragile);
+  add('refrigerated', 'Refrigerated', pricing.refrigerationSurchargeJmd, traits.refrigerated);
+  add('oversized', 'Oversized package', pricing.oversizedSurchargeJmd, pricing.oversizedSideIn !== null && traits.longestSideIn !== null && traits.longestSideIn.greaterThan(pricing.oversizedSideIn));
+  add('heavy', 'Heavy package', pricing.heavySurchargeJmd, pricing.heavyPackageLb !== null && traits.heaviestPackageLb.greaterThan(pricing.heavyPackageLb));
+  add('rural', 'Rural area', pricing.ruralSurchargeJmd, route.toParish !== null && pricing.zones.rural.has(route.toParish));
+  return charges;
+}
+
 /**
  * What IsleDash costs from a seller pinned at `from` to a buyer at `to`, for
- * a delivery weighing `weightLb` in all, or why it isn't offered.
+ * a delivery weighing `weightLb` in all, or why it isn't offered. `route`
+ * and `traits` bring in the parish zones and surcharges.
  */
-export function isleDashQuote(pricing: IsleDashPricing, from: MapPin | null, to: MapPin | null, weightLb: Decimal = new Decimal(0)): IsleDashQuote {
+export function isleDashQuote(
+  pricing: IsleDashPricing,
+  from: MapPin | null,
+  to: MapPin | null,
+  weightLb: Decimal = new Decimal(0),
+  route: QuoteRoute = { fromParish: null, toParish: null },
+  traits: PackageTraits = NO_TRAITS,
+): IsleDashQuote {
   const km = from && to ? deliveryKm(pricing, from, to) : null;
-  if (km && pricing.maxKm !== null && km.greaterThan(pricing.maxKm)) {
-    return {
-      available: false,
-      rate: null,
-      distanceKm: km,
-      weightLb,
-      reason: `IsleDash doesn't deliver this far (${km.toFixed(1)} km — the limit is ${pricing.maxKm.toDecimalPlaces(1).toString()} km)`,
-    };
+  const unavailable = (reason: string): IsleDashQuote => ({ available: false, rate: null, distanceKm: km, weightLb, reason, route });
+
+  if (route.toParish && pricing.zones.unserved.has(route.toParish)) {
+    return unavailable(`IsleDash doesn't deliver to ${route.toParish} yet`);
+  }
+  const parishRate = route.fromParish && route.toParish ? (pricing.zones.rates.get(zoneRateKey(route.fromParish, route.toParish)) ?? null) : null;
+  if (!parishRate && km && pricing.maxKm !== null && km.greaterThan(pricing.maxKm)) {
+    return unavailable(`IsleDash doesn't deliver this far (${km.toFixed(1)} km — the limit is ${pricing.maxKm.toDecimalPlaces(1).toString()} km)`);
   }
   if (pricing.maxWeightLb !== null && weightLb.greaterThan(pricing.maxWeightLb)) {
-    return {
-      available: false,
-      rate: null,
-      distanceKm: km,
-      weightLb,
-      reason: `Too heavy for IsleDash (${lb(weightLb)} lb — the limit is ${lb(pricing.maxWeightLb)} lb)`,
-    };
+    return unavailable(`Too heavy for IsleDash (${lb(weightLb)} lb — the limit is ${lb(pricing.maxWeightLb)} lb)`);
   }
-  const base = km ? distanceFee(pricing, km) : pricing.fallbackFeeJmd;
-  const extra = weightFee(pricing, weightLb);
+
+  const [basis, base]: [QuoteBreakdown['basis'], Decimal] = parishRate
+    ? ['parish_rate', dollars(parishRate)]
+    : km
+      ? ['distance', distanceFee(pricing, km)]
+      : ['fallback', pricing.fallbackFeeJmd];
+  const weightJmd = weightFee(pricing, weightLb);
+  const charges = surcharges(pricing, traits, route);
+  const chargesTotal = charges.reduce((sum, c) => sum.plus(c.amountJmd), new Decimal(0));
+  const fuel = dollars(base.plus(weightJmd).plus(chargesTotal).times(pricing.fuelSurchargePercent).dividedBy(100));
+  if (fuel.greaterThan(0)) charges.push({ key: 'fuel', label: 'Fuel', amountJmd: fuel });
+
   return {
     available: true,
-    rate: { baseFeeJmd: base.plus(extra), extraItemPercent: chargesByWeight(pricing) ? 0 : pricing.extraItemPercent },
+    rate: {
+      baseFeeJmd: base.plus(weightJmd),
+      extraItemPercent: chargesByWeight(pricing) ? 0 : pricing.extraItemPercent,
+      perDeliveryJmd: chargesTotal.plus(fuel),
+    },
     distanceKm: km,
     missingPin: km ? null : !from ? 'seller' : 'buyer',
     weightLb,
-    weightFeeJmd: extra,
+    weightFeeJmd: weightJmd,
+    breakdown: { basis, baseJmd: base, weightJmd, charges },
+    route,
   };
 }
 
@@ -175,6 +281,24 @@ export function pricingToJson(p: IsleDashPricing) {
     volumetricEnabled: p.volumetricEnabled,
     volumetricDivisor: Number(p.volumetricDivisor),
     driverSharePercent: p.driverSharePercent,
+    fragileSurchargeJmd: money(p.fragileSurchargeJmd),
+    refrigerationSurchargeJmd: money(p.refrigerationSurchargeJmd),
+    oversizedSurchargeJmd: money(p.oversizedSurchargeJmd),
+    oversizedSideIn: p.oversizedSideIn === null ? null : Number(p.oversizedSideIn),
+    heavySurchargeJmd: money(p.heavySurchargeJmd),
+    heavyPackageLb: p.heavyPackageLb === null ? null : Number(p.heavyPackageLb),
+    ruralSurchargeJmd: money(p.ruralSurchargeJmd),
+    fuelSurchargePercent: Number(p.fuelSurchargePercent),
+  };
+}
+
+/** A quote's breakdown as JSON (order snapshots, previews). */
+export function breakdownToJson(b: QuoteBreakdown) {
+  return {
+    basis: b.basis,
+    baseJmd: b.baseJmd.toFixed(2),
+    weightJmd: b.weightJmd.toFixed(2),
+    charges: b.charges.map((c) => ({ key: c.key, label: c.label, amountJmd: c.amountJmd.toFixed(2) })),
   };
 }
 
