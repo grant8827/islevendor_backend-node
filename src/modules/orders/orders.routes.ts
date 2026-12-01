@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { Decimal } from 'decimal.js';
-import { Prisma, UserRole } from '@prisma/client';
+import { Prisma, UserRole, type DeliveryMethod } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { HttpError } from '../../middleware/errorHandler.js';
@@ -17,9 +17,25 @@ import {
   isleDashUnavailableReason,
   perItemFees,
   pickupLocationOf,
+  rateFor,
   requireRate,
+  shippingTotal,
   type DeliverySettings,
+  type ShippingRate,
 } from '../../lib/deliveryOptions.js';
+import {
+  FREE_SHIPPING_SELECT,
+  FreeShippingUnfundedError,
+  allocate,
+  describeFreeShipping,
+  freeShippingBlocker,
+  fundDelivery,
+  type FreeShippingRules,
+  type Funding,
+} from '../../lib/freeShipping.js';
+import { getSocketServer } from '../../lib/socket.js';
+import { recordAuditEvent } from '../../lib/audit.js';
+import type { MapPin } from '../../lib/isleDashPricing.js';
 import { effectiveFeeStructure, getIsleDashPricing, platformCommissionRate } from '../../lib/platformSettings.js';
 import { breakdownToJson, pricingToJson, pricingToJsonWithMiles, splitIsleDashFee, type IsleDashPricing, type IsleDashQuote, type PackageTraits } from '../../lib/isleDashPricing.js';
 import { combineTraits, lineTraits, unitWeight, type ProductShippingDetails } from '../../lib/productShipping.js';
@@ -56,8 +72,8 @@ function findAffiliateListing(db: Db, line: Line) {
       masterProduct: { isActive: true, warehouse: APPROVED_SELLER },
     },
     include: {
-      masterProduct: { include: { warehouse: { select: { id: true, name: true, resellerCommissionPercent: true, ...DELIVERY_SETTINGS_SELECT } } } },
-      store: { select: { storeName: true } },
+      masterProduct: { include: { warehouse: { select: { id: true, name: true, resellerCommissionPercent: true, ...DELIVERY_SETTINGS_SELECT, ...FREE_SHIPPING_SELECT } } } },
+      store: { select: { storeName: true, houseWarehouseId: true } },
     },
   });
 }
@@ -65,7 +81,7 @@ function findAffiliateListing(db: Db, line: Line) {
 function findShopProduct(db: Db, line: Line) {
   return db.shopProduct.findFirst({
     where: { id: line.masterProductId, shopId: line.storeId, isActive: true, shop: APPROVED_SELLER },
-    include: { shop: { select: { id: true, shopName: true, pickupAddress: true, ...DELIVERY_SETTINGS_SELECT } } },
+    include: { shop: { select: { id: true, shopName: true, pickupAddress: true, ...DELIVERY_SETTINGS_SELECT, ...FREE_SHIPPING_SELECT } } },
   });
 }
 
@@ -88,7 +104,13 @@ interface ResolvedLine {
   title: string;
   imageUrl: string | null;
   sellerName: string;
-  seller: DeliverySettings;
+  seller: DeliverySettings & FreeShippingRules;
+  /** The business that packs and ships it — and pays its delivery when it's free. */
+  shipper: { kind: 'shop' | 'warehouse'; id: string; name: string };
+  /** The product offers free shipping (lib/freeShipping.ts). */
+  freeShipping: boolean;
+  /** What this line credits the shipper at payment, before any free-shipping deduction (ledger.service.ts). */
+  vendorProceedsJmd: Decimal;
   stockQuantity: number;
   /** The whole line's chargeable weight (unit × quantity, lib/productShipping.ts); products with none count as 0. */
   weightLb: Decimal;
@@ -127,6 +149,9 @@ async function resolveLine(db: Db, line: Line, pricing: VolumetricSettings): Pro
       imageUrl: product.imageUrl,
       sellerName: product.shop.shopName,
       seller: product.shop,
+      shipper: { kind: 'shop', id: product.shop.id, name: product.shop.shopName },
+      freeShipping: product.offersFreeShipping,
+      vendorProceedsJmd: itemTotal,
       stockQuantity: product.stockQuantity,
       weightLb: lineWeight(product, line.quantity, pricing),
       traits: lineTraits(product, pricing),
@@ -165,6 +190,11 @@ async function resolveLine(db: Db, line: Line, pricing: VolumetricSettings): Pro
     // Customers buy from the reseller; it ships from their supplier.
     sellerName: `${listing.store.storeName} (ships from ${warehouse.parish})`,
     seller: warehouse,
+    shipper: { kind: 'warehouse', id: warehouse.id, name: warehouse.name },
+    freeShipping: listing.masterProduct.offersFreeShipping,
+    // The warehouse is credited the wholesale price, plus the margin when it
+    // sells on its own house store (ledger.service.ts).
+    vendorProceedsJmd: listing.store.houseWarehouseId ? price.wholesaleTotalJmd.plus(price.resellerMarginJmd) : price.wholesaleTotalJmd,
     stockQuantity: listing.masterProduct.stockQuantity,
     weightLb: lineWeight(listing.masterProduct, line.quantity, pricing),
     traits: lineTraits(listing.masterProduct, pricing),
@@ -205,6 +235,88 @@ const deliveryParishSchema = z.preprocess(
 
 function resolveDeliveryParish(chosen: Parish | null | undefined, pin: { latitude: number; longitude: number } | null): Parish | null {
   return chosen ?? (pin ? nearestParish(pin) : null);
+}
+
+/**
+ * One business's delivery by one method, all its items together: the full
+ * fee, who pays it (lib/freeShipping.ts), and each order's part. The fee is
+ * shared across orders unit by unit in cart order; the business's free
+ * shipping part in proportion to each order's fee.
+ */
+interface DeliveryPlan {
+  feeJmd: Decimal;
+  /** Who pays; null when nothing in it ships free. */
+  funding: Funding | null;
+  /** Why its free-shipping items don't ship free this time (the customer pays the fee). */
+  freeReason: string | null;
+  orders: { lines: ResolvedLine[]; feeJmd: Decimal; vendorJmd: Decimal; proceedsJmd: Decimal }[];
+  /** The first order whose earnings can't cover the business's part. */
+  unfunded: { vendorJmd: Decimal; proceedsJmd: Decimal; lines: ResolvedLine[] } | null;
+}
+
+function planDelivery(
+  sellerLines: ResolvedLine[],
+  method: DeliveryMethod,
+  rate: ShippingRate,
+  isleDash: IsleDashQuote,
+  ctx: { pricing: IsleDashPricing; pin: MapPin | null; toParish: Parish | null },
+): DeliveryPlan {
+  const seller = sellerLines[0].seller;
+  const unitFees = perItemFees(rate, unitsOf(sellerLines));
+  const feeJmd = sum(unitFees);
+
+  let funding: Funding | null = null;
+  let freeReason: string | null = null;
+  if (method !== 'PICKUP' && feeJmd.greaterThan(0) && sellerLines.some((l) => l.freeShipping)) {
+    freeReason = freeShippingBlocker(seller, {
+      method,
+      toParish: ctx.toParish,
+      distanceKm: isleDash.distanceKm,
+      goodsJmd: sum(sellerLines.map((l) => l.goodsTotalJmd)),
+      weightLb: weightOf(sellerLines),
+    });
+    if (!freeReason) {
+      // The customer pays what the delivery would cost without the free items.
+      const paid = sellerLines.filter((l) => !l.freeShipping);
+      let paidRate = rate;
+      if (method === 'ISLEDASH' && paid.length) {
+        const q = isleDashQuoteFor(seller, ctx.pricing, ctx.pin, weightOf(paid), ctx.toParish, traitsOf(paid));
+        if (q.available) paidRate = q.rate;
+      }
+      funding = fundDelivery(feeJmd, paid.length ? shippingTotal(paidRate, unitsOf(paid)) : new Decimal(0), seller.freeShippingMaxFundedJmd);
+    }
+  }
+
+  const groups = [...groupBy(sellerLines, (l) => l.orderKey).values()];
+  const orderFees = groups.map((lines) => sum(unitFees.splice(0, unitsOf(lines))));
+  const vendorParts = funding ? allocate(funding.vendorJmd, orderFees) : orderFees.map(() => new Decimal(0));
+  const orders = groups.map((lines, i) => ({
+    lines,
+    feeJmd: orderFees[i],
+    vendorJmd: vendorParts[i],
+    // A seller delivery's fee is the business's own, so it can always pay its part from it.
+    proceedsJmd: sum(lines.map((l) => l.vendorProceedsJmd)).plus(method === 'SELLER_DELIVERY' ? orderFees[i] : 0),
+  }));
+  const short = orders.find((o) => o.vendorJmd.greaterThan(o.proceedsJmd));
+  return { feeJmd, funding, freeReason, orders, unfunded: short ? { vendorJmd: short.vendorJmd, proceedsJmd: short.proceedsJmd, lines: short.lines } : null };
+}
+
+/** How one order's delivery fee was paid, kept on the order. */
+function fundingSnapshot(plan: DeliveryPlan, order: DeliveryPlan['orders'][number]) {
+  const free = order.lines.some((l) => l.freeShipping);
+  if (!free && order.vendorJmd.isZero()) return null;
+  return {
+    feeJmd: order.feeJmd.toFixed(2),
+    customerJmd: order.feeJmd.minus(order.vendorJmd).toFixed(2),
+    vendorJmd: order.vendorJmd.toFixed(2),
+    // The whole delivery from this business, which this order is part of.
+    delivery: plan.funding
+      ? { feeJmd: plan.funding.feeJmd.toFixed(2), customerJmd: plan.funding.customerJmd.toFixed(2), vendorJmd: plan.funding.vendorJmd.toFixed(2), capped: plan.funding.capped }
+      : { feeJmd: plan.feeJmd.toFixed(2), customerJmd: plan.feeJmd.toFixed(2), vendorJmd: '0.00', capped: false },
+    freeShippingApplied: plan.funding !== null,
+    notAppliedReason: plan.freeReason,
+    proceedsJmd: order.proceedsJmd.toFixed(2),
+  };
 }
 
 /** Everything that went into an IsleDash order's price, kept on the order. */
@@ -300,15 +412,26 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
       const rate = requireRate(sellerLines[0].seller, method, isleDash);
       if (method !== 'PICKUP' && !deliveryAddress) throw new HttpError(400, 'Enter a delivery address');
 
-      // This seller's shipping, unit by unit in cart order, then summed per order.
-      const unitFees = perItemFees(rate, unitsOf(sellerLines));
-      const sellerFee = sum(unitFees);
+      // This seller's shipping, unit by unit in cart order, then summed per
+      // order, and who pays it (free shipping: lib/freeShipping.ts).
+      const plan = planDelivery(sellerLines, method, rate, isleDash, { pricing: isleDashPricing, pin, toParish });
+      if (plan.unfunded) {
+        // Never quietly charged to the customer instead: the checkout stops,
+        // and the business is told (see notifyUnfundedFreeShipping).
+        throw new FreeShippingUnfundedError(sellerLines[0].shipper, {
+          vendorJmd: plan.unfunded.vendorJmd.toFixed(2),
+          proceedsJmd: plan.unfunded.proceedsJmd.toFixed(2),
+          products: plan.unfunded.lines.filter((l) => l.freeShipping).map((l) => l.title),
+        });
+      }
+      const sellerFee = plan.feeJmd;
       const checkoutGroupId = randomUUID();
 
-      for (const lines of groupBy(sellerLines, (l) => l.orderKey).values()) {
-        const fee = sum(unitFees.splice(0, unitsOf(lines)));
+      for (const planned of plan.orders) {
+        const { lines, feeJmd: fee, vendorJmd } = planned;
         // An IsleDash fee is shared between the driver and IsleVendor at the
-        // admin's current split; the order keeps both parts.
+        // admin's current split; the order keeps both parts. The full fee,
+        // whoever pays it: free shipping never cuts the driver's pay.
         const isleDashSplit = method === 'ISLEDASH' ? splitIsleDashFee(isleDashPricing, fee) : null;
         const driverFee = isleDashSplit?.driverJmd ?? new Decimal(0);
         const sellerDeliveryFee = method === 'SELLER_DELIVERY' ? fee : new Decimal(0);
@@ -322,12 +445,15 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
             // product per order (see the Order model).
             ...lines[0].itemFields,
             quantity: unitsOf(lines),
-            totalPaidJmd: goodsTotal.plus(fee).toFixed(2),
+            // The customer pays the fee less the business's free-shipping part.
+            totalPaidJmd: goodsTotal.plus(fee).minus(vendorJmd).toFixed(2),
             wholesaleTotalJmd: sum(lines.map((l) => l.wholesaleTotalJmd)).toFixed(2),
             resellerMarginJmd: sum(lines.map((l) => l.resellerMarginJmd)).toFixed(2),
             driverFeeJmd: driverFee.toFixed(2),
             isleDashCommissionJmd: (isleDashSplit?.platformJmd ?? new Decimal(0)).toFixed(2),
             sellerDeliveryFeeJmd: sellerDeliveryFee.toFixed(2),
+            vendorShippingJmd: vendorJmd.toFixed(2),
+            shippingFunding: fundingSnapshot(plan, planned) ?? Prisma.DbNull,
             platformCommissionJmd: sum(lines.map((l) => l.platformCommissionJmd)).toFixed(2),
             deliveryMethod: method,
             // A pickup records where to collect, so every seller view and
@@ -347,6 +473,7 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
                 title: l.title,
                 imageUrl: l.imageUrl,
                 quantity: l.line.quantity,
+                freeShipping: l.freeShipping,
                 goodsTotalJmd: l.goodsTotalJmd.toFixed(2),
                 wholesaleTotalJmd: l.wholesaleTotalJmd.toFixed(2),
                 resellerMarginJmd: l.resellerMarginJmd.toFixed(2),
@@ -421,6 +548,7 @@ ordersRouter.post('/quote', async (req, res, next) => {
         sellerKey: r.sellerKey,
         goodsTotalJmd: r.goodsTotalJmd.toFixed(2),
         serviceFeeJmd: line.kind === 'STORE' ? r.platformCommissionJmd.toFixed(2) : '0.00',
+        freeShipping: r.freeShipping,
       };
     });
 
@@ -428,13 +556,36 @@ ordersRouter.post('/quote', async (req, res, next) => {
     const sellers = [...groupBySeller(resolved.filter((r): r is ResolvedLine => r !== null))].map(([key, group]) => {
       const sellerAvailable = available.filter((r) => r.sellerKey === key);
       const units = unitsOf(sellerAvailable);
-      const isleDash = isleDashQuoteFor(group[0].seller, isleDashPricing, deliveryLocation ?? null, weightOf(sellerAvailable), toParish, traitsOf(sellerAvailable));
+      const seller = group[0].seller;
+      const isleDash = isleDashQuoteFor(seller, isleDashPricing, deliveryLocation ?? null, weightOf(sellerAvailable), toParish, traitsOf(sellerAvailable));
+      const hasFree = sellerAvailable.some((l) => l.freeShipping);
+      const options = deliveryOptionsFor(seller, isleDash, Math.max(units, 1)).map((option) => {
+        const rate = rateFor(seller, option.method, isleDash);
+        if (!hasFree || option.method === 'PICKUP' || !rate) return { ...option, fullFeeJmd: option.feeJmd, freeShipping: null };
+        // feeJmd becomes what the customer pays; fullFeeJmd is the delivery's real cost.
+        const plan = planDelivery(sellerAvailable, option.method, rate, isleDash, { pricing: isleDashPricing, pin: deliveryLocation ?? null, toParish });
+        return {
+          ...option,
+          feeJmd: (plan.funding?.customerJmd ?? plan.feeJmd).toFixed(2),
+          fullFeeJmd: plan.feeJmd.toFixed(2),
+          freeShipping: {
+            applies: plan.funding !== null,
+            sellerPaysJmd: (plan.funding?.vendorJmd ?? new Decimal(0)).toFixed(2),
+            capped: plan.funding?.capped ?? false,
+            // Why it doesn't apply this time; the customer pays the fee.
+            reason: plan.freeReason,
+            // The seller can't cover it: this option can't be chosen.
+            blocked: plan.unfunded ? `${group[0].shipper.name} can't cover free delivery on this order right now — choose another option` : null,
+          },
+        };
+      });
       return {
         key,
         name: group[0].sellerName,
         units,
-        options: deliveryOptionsFor(group[0].seller, isleDash, Math.max(units, 1)),
-        isleDashUnavailable: isleDashUnavailableReason(group[0].seller, isleDash),
+        options,
+        isleDashUnavailable: isleDashUnavailableReason(seller, isleDash),
+        freeShippingTerms: hasFree ? describeFreeShipping(seller) : null,
       };
     });
 
@@ -446,10 +597,33 @@ ordersRouter.post('/quote', async (req, res, next) => {
   }
 });
 
+/**
+ * A checkout stopped because a business couldn't cover its free shipping:
+ * tells the business (live, and on record for its Free Shipping card), so it
+ * can change its offer. Best-effort: the customer's error stands regardless.
+ */
+async function notifyUnfundedFreeShipping(req: Request, err: unknown) {
+  if (!(err instanceof FreeShippingUnfundedError)) return;
+  try {
+    await recordAuditEvent(req, {
+      action: 'free_shipping.checkout_blocked',
+      targetType: err.seller.kind,
+      targetId: err.seller.id,
+      metadata: { ...err.detail },
+    });
+    getSocketServer().to(`${err.seller.kind}_${err.seller.id}`).emit('FREE_SHIPPING_BLOCKED', { ...err.detail });
+  } catch {
+    // No socket server (a script), or the record failed — the customer was still told.
+  }
+}
+
 // Places the whole cart — see placeCheckout.
 ordersRouter.post('/checkout', requireAuth, requireRole(UserRole.CUSTOMER, UserRole.ADMIN), async (req, res, next) => {
   try {
-    const orders = await placeCheckout(req.user!.sub, checkoutSchema.parse(req.body));
+    const orders = await placeCheckout(req.user!.sub, checkoutSchema.parse(req.body)).catch(async (err) => {
+      await notifyUnfundedFreeShipping(req, err);
+      throw err;
+    });
     // One WiPay payment for the whole cart. The orders are placed either way:
     // if paying can't start, the customer can pay for them later.
     res.status(201).json({ orders, payment: await paymentFor(req, orders.map((o) => o.id)) });
@@ -483,6 +657,9 @@ ordersRouter.post('/', requireAuth, requireRole(UserRole.CUSTOMER, UserRole.ADMI
       deliveryAddress,
       deliveryLocation,
       deliveryParish,
+    }).catch(async (err) => {
+      await notifyUnfundedFreeShipping(req, err);
+      throw err;
     });
     const payment = await paymentFor(req, [order.id]);
     res.status(201).json({ ...order, checkoutUrl: payment?.checkoutUrl ?? null, paymentId: payment?.id ?? null });

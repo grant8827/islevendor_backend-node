@@ -11,6 +11,17 @@ import { breakdownToJson, isleDashQuote, sellerPin, splitIsleDashFee, type MapPi
 import { perItemFees, shippingTotal } from '../../lib/deliveryOptions.js';
 import { PARISHES, PARISH_COORDS, canonicalParish, type Parish } from '../../lib/parishes.js';
 import { lineTraits, productShippingSchema, unitWeight } from '../../lib/productShipping.js';
+import { recordAuditEvent } from '../../lib/audit.js';
+import {
+  describeFreeShipping,
+  freeShippingBlocker,
+  freeShippingLive,
+  freeShippingPolicyJson,
+  freeShippingRulesSchema,
+  freeShippingRulesToJson,
+  fundDelivery,
+  type FreeShippingRules,
+} from '../../lib/freeShipping.js';
 
 export const shippingRouter = Router();
 
@@ -22,17 +33,24 @@ const previewSchema = productShippingSchema.extend({
   quantity: z.number().int().min(1).max(1000).default(1),
   // The customer's price for one unit, to warn when shipping costs more.
   priceJmd: z.number().positive().optional(),
+  // Preview it as a free-shipping product: what the business would pay.
+  offersFreeShipping: z.boolean().optional(),
 });
 
-async function origin(from: z.infer<typeof previewSchema>['from'], user: NonNullable<Express.Request['user']>): Promise<{ pin: MapPin | null; parish: Parish | null }> {
-  if (from.kind === 'warehouse') {
-    const { warehouse } = await assertWarehouseAccess(from.id, user);
-    return { pin: sellerPin(warehouse), parish: canonicalParish(warehouse.parish) };
-  }
+type Business = { kind: 'shop' | 'warehouse'; id: string };
+
+/** A shop its owner runs, or a warehouse the user works at (`adminOnly`: owner or admin). */
+async function loadBusiness(from: Business, user: NonNullable<Express.Request['user']>, { adminOnly = false } = {}) {
+  if (from.kind === 'warehouse') return (await assertWarehouseAccess(from.id, user, { adminOnly })).warehouse;
   const shop = await prisma.shop.findUnique({ where: { id: from.id } });
   if (!shop) throw new HttpError(404, 'Shop not found');
   if (shop.userId !== user.sub && user.role !== UserRole.ADMIN) throw new HttpError(403, 'You do not own this shop');
-  return { pin: sellerPin(shop), parish: canonicalParish(shop.parish) };
+  return shop;
+}
+
+async function origin(from: Business, user: NonNullable<Express.Request['user']>): Promise<{ pin: MapPin | null; parish: Parish | null; rules: FreeShippingRules }> {
+  const business = await loadBusiness(from, user);
+  return { pin: sellerPin(business), parish: canonicalParish(business.parish), rules: business };
 }
 
 const lb = (d: Decimal) => d.toDecimalPlaces(2).toString();
@@ -45,7 +63,7 @@ shippingRouter.post('/preview', requireAuth, async (req, res, next) => {
   try {
     const input = previewSchema.parse(req.body);
     const pricing = await getIsleDashPricing();
-    const { pin: from, parish: fromParish } = await origin(input.from, req.user!);
+    const { pin: from, parish: fromParish, rules } = await origin(input.from, req.user!);
     const centre = PARISH_COORDS[input.destinationParish];
     const to = { latitude: centre.lat, longitude: centre.lng };
 
@@ -70,8 +88,40 @@ shippingRouter.post('/preview', requireAuth, async (req, res, next) => {
 
     const feeJmd = shippingTotal(quote.rate, input.quantity);
     const split = splitIsleDashFee(pricing, feeJmd);
-    if (input.priceJmd && feeJmd.greaterThan(new Decimal(input.priceJmd).times(input.quantity))) {
+    const proceeds = input.priceJmd ? new Decimal(input.priceJmd).times(input.quantity) : null;
+    if (proceeds && feeJmd.greaterThan(proceeds)) {
       warnings.push('Delivery costs more than the product itself.');
+    }
+
+    // As a free-shipping product: whether this delivery would qualify under
+    // the business's rules, and what it would pay out of its earnings.
+    let freeShipping = null;
+    if (input.offersFreeShipping) {
+      const reason = freeShippingBlocker(rules, {
+        method: 'ISLEDASH',
+        toParish: input.destinationParish,
+        distanceKm: quote.distanceKm,
+        // Without a price, the minimum-order rule can't be judged; let it pass.
+        goodsJmd: proceeds ?? new Decimal(Number.MAX_SAFE_INTEGER),
+        weightLb: totalLb,
+      });
+      const funding = reason ? null : fundDelivery(feeJmd, new Decimal(0), rules.freeShippingMaxFundedJmd);
+      const net = proceeds && funding ? proceeds.minus(funding.vendorJmd) : null;
+      if (reason) warnings.push(`Free shipping wouldn't apply to this delivery: ${reason}.`);
+      if (net?.isNegative()) {
+        warnings.push(
+          `Your earnings on this sale wouldn't cover the free delivery, so customers couldn't check out with it. Raise the price, cap what you pay per delivery, or limit free shipping by distance or parish.`,
+        );
+      }
+      freeShipping = {
+        applies: funding !== null,
+        reason,
+        customerPaysJmd: (funding?.customerJmd ?? feeJmd).toFixed(2),
+        sellerPaysJmd: (funding?.vendorJmd ?? new Decimal(0)).toFixed(2),
+        capped: funding?.capped ?? false,
+        proceedsJmd: proceeds?.toFixed(2) ?? null,
+        netJmd: net?.toFixed(2) ?? null,
+      };
     }
 
     res.json({
@@ -85,6 +135,7 @@ shippingRouter.post('/preview', requireAuth, async (req, res, next) => {
       breakdown: breakdownToJson(quote.breakdown),
       driverJmd: split.driverJmd.toFixed(2),
       platformJmd: split.platformJmd.toFixed(2),
+      freeShipping,
       warnings,
     });
   } catch (err) {
@@ -101,3 +152,65 @@ function weightsJson(w: ReturnType<typeof unitWeight>, totalLb: Decimal, volumet
     volumetricEnabled,
   };
 }
+
+// ── Free shipping (lib/freeShipping.ts) ─────────────────────────────────────
+
+// The wording a business agrees to when it offers free shipping on a product.
+shippingRouter.get('/free-shipping/policy', requireAuth, (_req, res) => {
+  res.json(freeShippingPolicyJson());
+});
+
+const businessParams = z.object({ kind: z.enum(['shop', 'warehouse']), id: z.string().uuid() });
+
+/** A business's free-shipping rules, how they read to customers, and recent checkouts its free shipping couldn't cover. */
+async function freeShippingView(business: { id: string } & FreeShippingRules, kind: 'shop' | 'warehouse') {
+  const [products, blocked] = await Promise.all([
+    kind === 'shop'
+      ? prisma.shopProduct.count({ where: { shopId: business.id, offersFreeShipping: true } })
+      : prisma.masterProduct.count({ where: { warehouseId: business.id, offersFreeShipping: true } }),
+    prisma.auditEvent.findMany({
+      where: { action: 'free_shipping.checkout_blocked', targetType: kind, targetId: business.id, createdAt: { gte: new Date(Date.now() - 30 * 24 * 3600 * 1000) } },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+      select: { createdAt: true, metadata: true },
+    }),
+  ]);
+  return {
+    rules: freeShippingRulesToJson(business),
+    offersIsleDash: business.offersIsleDash,
+    offersSellerDelivery: business.offersSellerDelivery,
+    live: freeShippingLive(business),
+    terms: describeFreeShipping(business),
+    freeShippingProducts: products,
+    blockedCheckouts: blocked,
+  };
+}
+
+shippingRouter.get('/free-shipping/:kind/:id', requireAuth, async (req, res, next) => {
+  try {
+    const { kind, id } = businessParams.parse(req.params);
+    res.json(await freeShippingView(await loadBusiness({ kind, id }, req.user!), kind));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Which deliveries the business's free-shipping products ship free on.
+// Commits its money, so for a warehouse: owner and admins only.
+shippingRouter.put('/free-shipping/:kind/:id', requireAuth, async (req, res, next) => {
+  try {
+    const { kind, id } = businessParams.parse(req.params);
+    const input = freeShippingRulesSchema.parse(req.body);
+    const business = await loadBusiness({ kind, id }, req.user!, { adminOnly: true });
+    const updated = kind === 'shop' ? await prisma.shop.update({ where: { id }, data: input }) : await prisma.warehouse.update({ where: { id }, data: input });
+    await recordAuditEvent(req, {
+      action: 'free_shipping.rules_changed',
+      targetType: kind,
+      targetId: id,
+      metadata: { before: freeShippingRulesToJson(business), after: freeShippingRulesToJson(updated) },
+    });
+    res.json(await freeShippingView(updated, kind));
+  } catch (err) {
+    next(err);
+  }
+});

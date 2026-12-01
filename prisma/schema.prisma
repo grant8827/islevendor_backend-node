@@ -267,23 +267,36 @@ model Warehouse {
   // ── Delivery options this business offers customers at checkout (see
   // src/lib/deliveryOptions.ts). A reseller's orders ship from the
   // warehouse, so these live on warehouses and shops, not reseller stores.
-  offersIsleDash                 Boolean  @default(true) @map("offers_isledash")
-  offersSellerDelivery           Boolean  @default(false) @map("offers_seller_delivery")
+  offersIsleDash                 Boolean          @default(true) @map("offers_isledash")
+  offersSellerDelivery           Boolean          @default(false) @map("offers_seller_delivery")
   // The business's own delivery: what it charges, and anything the customer
   // should know ("Kingston and St. Andrew only, same day before 3pm").
-  sellerDeliveryFeeJmd           Decimal? @map("seller_delivery_fee_jmd") @db.Decimal(12, 2)
-  sellerDeliveryNote             String?  @map("seller_delivery_note")
+  sellerDeliveryFeeJmd           Decimal?         @map("seller_delivery_fee_jmd") @db.Decimal(12, 2)
+  sellerDeliveryNote             String?          @map("seller_delivery_note")
   // Each further item in the same checkout costs this % of the fee (the
   // first is charged in full). 50 = "first item full, each extra half".
-  sellerDeliveryExtraItemPercent Int      @default(50) @map("seller_delivery_extra_item_percent")
+  sellerDeliveryExtraItemPercent Int              @default(50) @map("seller_delivery_extra_item_percent")
   // Customer collects it themselves — always free.
-  offersPickup                   Boolean  @default(false) @map("offers_pickup")
-  pickupInstructions             String?  @map("pickup_instructions")
+  offersPickup                   Boolean          @default(false) @map("offers_pickup")
+  pickupInstructions             String?          @map("pickup_instructions")
+  // Vendor-funded free shipping (lib/freeShipping.ts): when a product it
+  // sells offers free shipping, these decide which deliveries qualify. Empty
+  // lists and nulls mean "no limit". The business pays the qualifying part
+  // of the fee out of that order's earnings, up to freeShippingMaxFundedJmd
+  // per delivery; the customer pays the rest.
+  freeShippingMethods            DeliveryMethod[] @default([ISLEDASH]) @map("free_shipping_methods")
+  freeShippingParishes           String[]         @default([]) @map("free_shipping_parishes")
+  freeShippingMaxKm              Decimal?         @map("free_shipping_max_km") @db.Decimal(7, 2)
+  freeShippingMinOrderJmd        Decimal?         @map("free_shipping_min_order_jmd") @db.Decimal(12, 2)
+  freeShippingMaxWeightLb        Decimal?         @map("free_shipping_max_weight_lb") @db.Decimal(9, 2)
+  freeShippingStartsAt           DateTime?        @map("free_shipping_starts_at") @db.Timestamptz
+  freeShippingEndsAt             DateTime?        @map("free_shipping_ends_at") @db.Timestamptz
+  freeShippingMaxFundedJmd       Decimal?         @map("free_shipping_max_funded_jmd") @db.Decimal(12, 2)
   // The seller's exact map pin, placed from its dashboard (see
   // lib/isleDashPricing.ts). Until then `location` is only a parish centre and
   // IsleDash charges the fallback fee; placing a pin updates both.
-  pinLatitude                    Decimal? @map("pin_latitude") @db.Decimal(9, 6)
-  pinLongitude                   Decimal? @map("pin_longitude") @db.Decimal(9, 6)
+  pinLatitude                    Decimal?         @map("pin_latitude") @db.Decimal(9, 6)
+  pinLongitude                   Decimal?         @map("pin_longitude") @db.Decimal(9, 6)
 
   user                 User                    @relation(fields: [userId], references: [id])
   products             MasterProduct[]
@@ -373,50 +386,57 @@ enum ProductCondition {
 }
 
 model MasterProduct {
-  id                 String           @id @default(uuid()) @db.Uuid
-  warehouseId        String           @map("warehouse_id") @db.Uuid
-  sku                String           @unique
-  title              String
-  description        String?
-  category           String
-  wholesalePriceJmd  Decimal          @map("wholesale_price_jmd") @db.Decimal(12, 2)
+  id                         String           @id @default(uuid()) @db.Uuid
+  warehouseId                String           @map("warehouse_id") @db.Uuid
+  sku                        String           @unique
+  title                      String
+  description                String?
+  category                   String
+  wholesalePriceJmd          Decimal          @map("wholesale_price_jmd") @db.Decimal(12, 2)
   // The warehouse's own B2B discount off its wholesale price — see
   // lib/pricing.ts: since the reseller's and platform's cuts are both
   // computed as a percentage *of* this (post-discount) price, discounting
   // it lowers everyone's take, not just the warehouse's, and also lowers
   // what the customer ultimately pays.
-  discountPercent    Int              @default(0) @map("discount_percent")
-  condition          ProductCondition @default(NEW)
+  discountPercent            Int              @default(0) @map("discount_percent")
+  condition                  ProductCondition @default(NEW)
   // Free-text shown to customers on the product page — return policy,
   // warranty, care instructions, whatever's relevant. Deliberately one
   // flexible field rather than several narrow ones.
-  productDetails     String?          @map("product_details")
-  stockQuantity      Int              @default(0) @map("stock_quantity")
+  productDetails             String?          @map("product_details")
+  stockQuantity              Int              @default(0) @map("stock_quantity")
   // Shipping weight of one unit, in pounds, for IsleDash weight pricing.
   // Null: not entered, counted as 0.
-  weightLb           Decimal?         @map("weight_lb") @db.Decimal(7, 2)
+  weightLb                   Decimal?         @map("weight_lb") @db.Decimal(7, 2)
   // Shipping details (see lib/productShipping.ts), stored in pounds and
   // inches whatever unit the seller typed. Packaging weight is the box,
   // padding and wrap; dimensions are the packed outside size, used for
   // volumetric weight when the admin switches it on.
-  packagingWeightLb  Decimal?         @map("packaging_weight_lb") @db.Decimal(7, 2)
-  packageLengthIn    Decimal?         @map("package_length_in") @db.Decimal(7, 2)
-  packageWidthIn     Decimal?         @map("package_width_in") @db.Decimal(7, 2)
-  packageHeightIn    Decimal?         @map("package_height_in") @db.Decimal(7, 2)
-  packageType        PackageType?     @map("package_type")
-  isFragile          Boolean          @default(false) @map("is_fragile")
-  isPerishable       Boolean          @default(false) @map("is_perishable")
-  needsRefrigeration Boolean          @default(false) @map("needs_refrigeration")
+  packagingWeightLb          Decimal?         @map("packaging_weight_lb") @db.Decimal(7, 2)
+  packageLengthIn            Decimal?         @map("package_length_in") @db.Decimal(7, 2)
+  packageWidthIn             Decimal?         @map("package_width_in") @db.Decimal(7, 2)
+  packageHeightIn            Decimal?         @map("package_height_in") @db.Decimal(7, 2)
+  packageType                PackageType?     @map("package_type")
+  isFragile                  Boolean          @default(false) @map("is_fragile")
+  isPerishable               Boolean          @default(false) @map("is_perishable")
+  needsRefrigeration         Boolean          @default(false) @map("needs_refrigeration")
+  // The business pays this product's delivery (lib/freeShipping.ts). Turning
+  // it on needs the business's acknowledgment of the free-shipping policy:
+  // who, when, and which version of the wording they agreed to.
+  offersFreeShipping         Boolean          @default(false) @map("offers_free_shipping")
+  freeShippingAcknowledgedAt DateTime?        @map("free_shipping_acknowledged_at") @db.Timestamptz
+  freeShippingAcknowledgedBy String?          @map("free_shipping_acknowledged_by") @db.Uuid
+  freeShippingPolicyVersion  String?          @map("free_shipping_policy_version")
   // imageUrl is always images[0] — kept as its own column so every existing
   // read site (ProductCard, cart, etc.) can keep reading a single field
   // without knowing about the gallery. images[] holds the full gallery,
   // main photo included, for the product detail page.
-  imageUrl           String?          @map("image_url")
-  images             String[]         @default([])
+  imageUrl                   String?          @map("image_url")
+  images                     String[]         @default([])
   // Suspended by the warehouse — hidden from the marketplace, but not
   // deleted (existing reseller listings and order history stay intact).
-  isActive           Boolean          @default(true) @map("is_active")
-  createdAt          DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  isActive                   Boolean          @default(true) @map("is_active")
+  createdAt                  DateTime         @default(now()) @map("created_at") @db.Timestamptz
 
   warehouse Warehouse              @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
   listings  StoreListing[]
@@ -628,23 +648,36 @@ model Shop {
   // ── Delivery options this business offers customers at checkout (see
   // src/lib/deliveryOptions.ts). A reseller's orders ship from the
   // warehouse, so these live on warehouses and shops, not reseller stores.
-  offersIsleDash                 Boolean  @default(true) @map("offers_isledash")
-  offersSellerDelivery           Boolean  @default(false) @map("offers_seller_delivery")
+  offersIsleDash                 Boolean          @default(true) @map("offers_isledash")
+  offersSellerDelivery           Boolean          @default(false) @map("offers_seller_delivery")
   // The business's own delivery: what it charges, and anything the customer
   // should know ("Kingston and St. Andrew only, same day before 3pm").
-  sellerDeliveryFeeJmd           Decimal? @map("seller_delivery_fee_jmd") @db.Decimal(12, 2)
-  sellerDeliveryNote             String?  @map("seller_delivery_note")
+  sellerDeliveryFeeJmd           Decimal?         @map("seller_delivery_fee_jmd") @db.Decimal(12, 2)
+  sellerDeliveryNote             String?          @map("seller_delivery_note")
   // Each further item in the same checkout costs this % of the fee (the
   // first is charged in full). 50 = "first item full, each extra half".
-  sellerDeliveryExtraItemPercent Int      @default(50) @map("seller_delivery_extra_item_percent")
+  sellerDeliveryExtraItemPercent Int              @default(50) @map("seller_delivery_extra_item_percent")
   // Customer collects it themselves — always free.
-  offersPickup                   Boolean  @default(false) @map("offers_pickup")
-  pickupInstructions             String?  @map("pickup_instructions")
+  offersPickup                   Boolean          @default(false) @map("offers_pickup")
+  pickupInstructions             String?          @map("pickup_instructions")
+  // Vendor-funded free shipping (lib/freeShipping.ts): when a product it
+  // sells offers free shipping, these decide which deliveries qualify. Empty
+  // lists and nulls mean "no limit". The business pays the qualifying part
+  // of the fee out of that order's earnings, up to freeShippingMaxFundedJmd
+  // per delivery; the customer pays the rest.
+  freeShippingMethods            DeliveryMethod[] @default([ISLEDASH]) @map("free_shipping_methods")
+  freeShippingParishes           String[]         @default([]) @map("free_shipping_parishes")
+  freeShippingMaxKm              Decimal?         @map("free_shipping_max_km") @db.Decimal(7, 2)
+  freeShippingMinOrderJmd        Decimal?         @map("free_shipping_min_order_jmd") @db.Decimal(12, 2)
+  freeShippingMaxWeightLb        Decimal?         @map("free_shipping_max_weight_lb") @db.Decimal(9, 2)
+  freeShippingStartsAt           DateTime?        @map("free_shipping_starts_at") @db.Timestamptz
+  freeShippingEndsAt             DateTime?        @map("free_shipping_ends_at") @db.Timestamptz
+  freeShippingMaxFundedJmd       Decimal?         @map("free_shipping_max_funded_jmd") @db.Decimal(12, 2)
   // The seller's exact map pin, placed from its dashboard (see
   // lib/isleDashPricing.ts). Until then `location` is only a parish centre and
   // IsleDash charges the fallback fee; placing a pin updates both.
-  pinLatitude                    Decimal? @map("pin_latitude") @db.Decimal(9, 6)
-  pinLongitude                   Decimal? @map("pin_longitude") @db.Decimal(9, 6)
+  pinLatitude                    Decimal?         @map("pin_latitude") @db.Decimal(9, 6)
+  pinLongitude                   Decimal?         @map("pin_longitude") @db.Decimal(9, 6)
 
   user                 User                  @relation(fields: [userId], references: [id])
   products             ShopProduct[]
@@ -655,35 +688,42 @@ model Shop {
 }
 
 model ShopProduct {
-  id                 String       @id @default(uuid()) @db.Uuid
-  shopId             String       @map("shop_id") @db.Uuid
-  sku                String       @unique
-  title              String
-  description        String?
-  category           String
-  priceJmd           Decimal      @map("price_jmd") @db.Decimal(12, 2)
-  discountPercent    Int          @default(0) @map("discount_percent")
-  isFeatured         Boolean      @default(false) @map("is_featured")
-  stockQuantity      Int          @default(0) @map("stock_quantity")
+  id                         String       @id @default(uuid()) @db.Uuid
+  shopId                     String       @map("shop_id") @db.Uuid
+  sku                        String       @unique
+  title                      String
+  description                String?
+  category                   String
+  priceJmd                   Decimal      @map("price_jmd") @db.Decimal(12, 2)
+  discountPercent            Int          @default(0) @map("discount_percent")
+  isFeatured                 Boolean      @default(false) @map("is_featured")
+  stockQuantity              Int          @default(0) @map("stock_quantity")
   // See MasterProduct.weightLb.
-  weightLb           Decimal?     @map("weight_lb") @db.Decimal(7, 2)
+  weightLb                   Decimal?     @map("weight_lb") @db.Decimal(7, 2)
   // Shipping details (see lib/productShipping.ts), stored in pounds and
   // inches whatever unit the seller typed. Packaging weight is the box,
   // padding and wrap; dimensions are the packed outside size, used for
   // volumetric weight when the admin switches it on.
-  packagingWeightLb  Decimal?     @map("packaging_weight_lb") @db.Decimal(7, 2)
-  packageLengthIn    Decimal?     @map("package_length_in") @db.Decimal(7, 2)
-  packageWidthIn     Decimal?     @map("package_width_in") @db.Decimal(7, 2)
-  packageHeightIn    Decimal?     @map("package_height_in") @db.Decimal(7, 2)
-  packageType        PackageType? @map("package_type")
-  isFragile          Boolean      @default(false) @map("is_fragile")
-  isPerishable       Boolean      @default(false) @map("is_perishable")
-  needsRefrigeration Boolean      @default(false) @map("needs_refrigeration")
+  packagingWeightLb          Decimal?     @map("packaging_weight_lb") @db.Decimal(7, 2)
+  packageLengthIn            Decimal?     @map("package_length_in") @db.Decimal(7, 2)
+  packageWidthIn             Decimal?     @map("package_width_in") @db.Decimal(7, 2)
+  packageHeightIn            Decimal?     @map("package_height_in") @db.Decimal(7, 2)
+  packageType                PackageType? @map("package_type")
+  isFragile                  Boolean      @default(false) @map("is_fragile")
+  isPerishable               Boolean      @default(false) @map("is_perishable")
+  needsRefrigeration         Boolean      @default(false) @map("needs_refrigeration")
+  // The business pays this product's delivery (lib/freeShipping.ts). Turning
+  // it on needs the business's acknowledgment of the free-shipping policy:
+  // who, when, and which version of the wording they agreed to.
+  offersFreeShipping         Boolean      @default(false) @map("offers_free_shipping")
+  freeShippingAcknowledgedAt DateTime?    @map("free_shipping_acknowledged_at") @db.Timestamptz
+  freeShippingAcknowledgedBy String?      @map("free_shipping_acknowledged_by") @db.Uuid
+  freeShippingPolicyVersion  String?      @map("free_shipping_policy_version")
   // See MasterProduct.imageUrl/images for why both exist.
-  imageUrl           String?      @map("image_url")
-  images             String[]     @default([])
-  isActive           Boolean      @default(true) @map("is_active")
-  createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  imageUrl                   String?      @map("image_url")
+  images                     String[]     @default([])
+  isActive                   Boolean      @default(true) @map("is_active")
+  createdAt                  DateTime     @default(now()) @map("created_at") @db.Timestamptz
 
   shop       Shop            @relation(fields: [shopId], references: [id], onDelete: Cascade)
   orders     Order[]
@@ -901,6 +941,12 @@ model Order {
   // changes can't alter what an order was charged or why.
   deliveryParish          String?               @map("delivery_parish")
   isleDashQuote           Json?                 @map("isledash_quote")
+  // Vendor-funded free shipping: the part of the delivery fee the business
+  // pays instead of the customer. Comes off the business's own ledger leg;
+  // the driver and IsleVendor still get the full fee (ledger.service.ts).
+  // shippingFunding records how the fee was split and why.
+  vendorShippingJmd       Decimal               @default(0) @map("vendor_shipping_jmd") @db.Decimal(12, 2)
+  shippingFunding         Json?                 @map("shipping_funding")
   status                  OrderStatus           @default(AWAITING_PAYMENT)
   deliveryAddress         String                @map("delivery_address")
   proofOfDeliveryImageUrl String?               @map("proof_of_delivery_image_url")
@@ -972,6 +1018,8 @@ model OrderItem {
   wholesaleTotalJmd     Decimal  @map("wholesale_total_jmd") @db.Decimal(12, 2)
   resellerMarginJmd     Decimal  @map("reseller_margin_jmd") @db.Decimal(12, 2)
   platformCommissionJmd Decimal  @map("platform_commission_jmd") @db.Decimal(12, 2)
+  // The product offered free shipping when it was bought.
+  freeShipping          Boolean  @default(false) @map("free_shipping")
   createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz
 
   order        Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)

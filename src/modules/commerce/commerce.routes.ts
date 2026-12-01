@@ -7,6 +7,7 @@ import { HttpError } from '../../middleware/errorHandler.js';
 import { computeAffiliatePricing } from '../../lib/pricing.js';
 import { imageUrlSchema } from '../../lib/validation.js';
 import { APPROVED_SELLER, assertApprovedSeller, assertHasPayoutDetails } from '../../lib/eligibility.js';
+import { FREE_SHIPPING_SELECT, freeShippingBadge, type FreeShippingRules } from '../../lib/freeShipping.js';
 
 export const commerceRouter = Router();
 
@@ -40,6 +41,12 @@ commerceRouter.post('/stores', requireAuth, requireRole(UserRole.RESELLER, UserR
   }
 });
 
+// Who agreed to a product's free-shipping terms is the seller's record, not the public's.
+function publicProduct<P extends { freeShippingAcknowledgedBy?: string | null }>(p: P): Omit<P, 'freeShippingAcknowledgedBy'> {
+  const { freeShippingAcknowledgedBy: _, ...rest } = p;
+  return rest;
+}
+
 // Shop products have no separate "listing" indirection the way affiliate
 // StoreListings do (a shop's product IS its listing), so this reshapes one
 // into the same { masterProduct, store, retailPriceJmd, kind } envelope an
@@ -54,7 +61,9 @@ function normalizeShopProduct<
     isActive: boolean;
     discountPercent: number;
     isFeatured: boolean;
-    shop: { shopName: string; slug: string; parish: string };
+    offersFreeShipping?: boolean;
+    freeShippingAcknowledgedBy?: string | null;
+    shop: { shopName: string; slug: string; parish: string } & Partial<FreeShippingRules>;
   },
 >(p: T) {
   const originalPrice = Number(p.priceJmd);
@@ -70,7 +79,9 @@ function normalizeShopProduct<
     isActive: p.isActive,
     kind: 'STORE' as const,
     shipFromParish: p.shop.parish,
-    masterProduct: { ...p, wholesalePriceJmd: p.priceJmd },
+    // Its terms when the product ships free right now (lib/freeShipping.ts).
+    freeShipping: freeShippingBadge(p, p.shop),
+    masterProduct: { ...publicProduct(p), wholesalePriceJmd: p.priceJmd },
     store: { storeName: p.shop.shopName, slug: p.shop.slug, parish: p.shop.parish },
   };
 }
@@ -87,7 +98,13 @@ function normalizeShopProduct<
 function normalizeAffiliateListing<
   T extends {
     storeId: string;
-    masterProduct: { wholesalePriceJmd: unknown; discountPercent: number; warehouse: { parish: string; resellerCommissionPercent: number } };
+    masterProduct: {
+      wholesalePriceJmd: unknown;
+      discountPercent: number;
+      offersFreeShipping?: boolean;
+      freeShippingAcknowledgedBy?: string | null;
+      warehouse: { parish: string; resellerCommissionPercent: number } & Partial<FreeShippingRules>;
+    };
   },
 >(l: T) {
   const { retailTotalJmd } = computeAffiliatePricing({
@@ -103,8 +120,11 @@ function normalizeAffiliateListing<
 
   return {
     ...l,
+    masterProduct: publicProduct(l.masterProduct),
     kind: 'AFFILIATE' as const,
     shipFromParish: l.masterProduct.warehouse.parish,
+    // Its terms when the product ships free right now (lib/freeShipping.ts).
+    freeShipping: freeShippingBadge(l.masterProduct, l.masterProduct.warehouse),
     retailPriceJmd: retailTotalJmd.toFixed(2),
     originalPriceJmd: originalRetailJmd.toFixed(2),
     discountPercent: l.masterProduct.discountPercent,
@@ -141,7 +161,7 @@ export async function findPublicListings({ category, q, ids }: { category?: stri
         },
       },
       include: {
-        masterProduct: { include: { warehouse: { select: { parish: true, resellerCommissionPercent: true } } } },
+        masterProduct: { include: { warehouse: { select: { parish: true, resellerCommissionPercent: true, ...FREE_SHIPPING_SELECT } } } },
         store: { select: { storeName: true, slug: true } },
       },
       orderBy: { masterProduct: { createdAt: 'desc' } },
@@ -154,7 +174,7 @@ export async function findPublicListings({ category, q, ids }: { category?: stri
         ...(category && category !== 'All' ? { category } : {}),
         ...(q ? { title: { contains: q, mode: 'insensitive' } } : {}),
       },
-      include: { shop: { select: { shopName: true, slug: true, parish: true } } },
+      include: { shop: { select: { shopName: true, slug: true, parish: true, ...FREE_SHIPPING_SELECT } } },
       orderBy: { createdAt: 'desc' },
     }),
   ]);
@@ -182,7 +202,7 @@ commerceRouter.get('/listings/:id', async (req, res, next) => {
     const affiliateListing = await prisma.storeListing.findUnique({
       where: { id },
       include: {
-        masterProduct: { include: { warehouse: { select: { parish: true, resellerCommissionPercent: true, applicantStatus: true } } } },
+        masterProduct: { include: { warehouse: { select: { parish: true, resellerCommissionPercent: true, ...FREE_SHIPPING_SELECT, applicantStatus: true } } } },
         store: { select: { storeName: true, slug: true, applicantStatus: true } },
       },
     });
@@ -204,7 +224,7 @@ commerceRouter.get('/listings/:id', async (req, res, next) => {
     } else {
       const shopProduct = await prisma.shopProduct.findUnique({
         where: { id },
-        include: { shop: { select: { shopName: true, slug: true, parish: true, applicantStatus: true } } },
+        include: { shop: { select: { shopName: true, slug: true, parish: true, ...FREE_SHIPPING_SELECT, applicantStatus: true } } },
       });
       if (!shopProduct || !shopProduct.isActive || shopProduct.shop.applicantStatus !== 'APPROVED') {
         throw new HttpError(404, 'This item is no longer available');
@@ -218,7 +238,7 @@ commerceRouter.get('/listings/:id', async (req, res, next) => {
       prisma.storeListing.findMany({
         where: { isActive: true, id: { not: id }, store: APPROVED_SELLER, masterProduct: { isActive: true, category, warehouse: APPROVED_SELLER } },
         include: {
-          masterProduct: { include: { warehouse: { select: { parish: true, resellerCommissionPercent: true } } } },
+          masterProduct: { include: { warehouse: { select: { parish: true, resellerCommissionPercent: true, ...FREE_SHIPPING_SELECT } } } },
           store: { select: { storeName: true, slug: true } },
         },
         orderBy: { masterProduct: { createdAt: 'desc' } },
@@ -226,7 +246,7 @@ commerceRouter.get('/listings/:id', async (req, res, next) => {
       }),
       prisma.shopProduct.findMany({
         where: { isActive: true, id: { not: id }, category, shop: APPROVED_SELLER },
-        include: { shop: { select: { shopName: true, slug: true, parish: true } } },
+        include: { shop: { select: { shopName: true, slug: true, parish: true, ...FREE_SHIPPING_SELECT } } },
         orderBy: { createdAt: 'desc' },
         take: RAIL_LIMIT,
       }),
@@ -238,7 +258,7 @@ commerceRouter.get('/listings/:id', async (req, res, next) => {
         ? prisma.storeListing.findMany({
             where: { isActive: true, id: { not: id }, storeId: listing.storeId, masterProduct: { isActive: true, warehouse: APPROVED_SELLER } },
             include: {
-              masterProduct: { include: { warehouse: { select: { parish: true, resellerCommissionPercent: true } } } },
+              masterProduct: { include: { warehouse: { select: { parish: true, resellerCommissionPercent: true, ...FREE_SHIPPING_SELECT } } } },
               store: { select: { storeName: true, slug: true } },
             },
             orderBy: { masterProduct: { createdAt: 'desc' } },
@@ -248,7 +268,7 @@ commerceRouter.get('/listings/:id', async (req, res, next) => {
       listing.kind === 'STORE'
         ? prisma.shopProduct.findMany({
             where: { isActive: true, id: { not: id }, shopId: listing.storeId },
-            include: { shop: { select: { shopName: true, slug: true, parish: true } } },
+            include: { shop: { select: { shopName: true, slug: true, parish: true, ...FREE_SHIPPING_SELECT } } },
             orderBy: { createdAt: 'desc' },
             take: RAIL_LIMIT,
           })
@@ -266,7 +286,7 @@ commerceRouter.get('/listings/:id', async (req, res, next) => {
     ].slice(0, RAIL_LIMIT);
     const moreFromSeller = [
       ...sellerAffiliate.map(normalizeAffiliateListing),
-      ...sellerShop.map(normalizeShopProduct),
+      ...sellerShop.map((p) => normalizeShopProduct(p)),
     ].slice(0, RAIL_LIMIT);
     const rating = { average: ratingRow[0]?.average ?? null, count: Number(ratingRow[0]?.count ?? 0) };
 
@@ -319,7 +339,7 @@ commerceRouter.get('/stores/:slug', async (req, res, next) => {
         listings: {
           where: { isActive: true, masterProduct: { isActive: true, warehouse: APPROVED_SELLER } },
           include: {
-            masterProduct: { include: { warehouse: { select: { parish: true, resellerCommissionPercent: true } } } },
+            masterProduct: { include: { warehouse: { select: { parish: true, resellerCommissionPercent: true, ...FREE_SHIPPING_SELECT } } } },
             store: { select: { storeName: true, slug: true } },
           },
           orderBy: { masterProduct: { createdAt: 'desc' } },
@@ -339,7 +359,7 @@ commerceRouter.get('/stores/:slug', async (req, res, next) => {
         parish: true,
         products: {
           where: { isActive: true },
-          include: { shop: { select: { shopName: true, slug: true, parish: true } } },
+          include: { shop: { select: { shopName: true, slug: true, parish: true, ...FREE_SHIPPING_SELECT } } },
           orderBy: { createdAt: 'desc' },
         },
       },
@@ -508,7 +528,7 @@ commerceRouter.get('/stores/:storeId/listings', requireAuth, requireRole(UserRol
     const listings = await prisma.storeListing.findMany({
       where: { storeId: store.id, isActive: true },
       include: {
-        masterProduct: { include: { warehouse: { select: { name: true, parish: true, resellerCommissionPercent: true } } } },
+        masterProduct: { include: { warehouse: { select: { name: true, parish: true, resellerCommissionPercent: true, ...FREE_SHIPPING_SELECT } } } },
         store: { select: { storeName: true, slug: true } },
       },
       orderBy: { masterProduct: { createdAt: 'desc' } },
