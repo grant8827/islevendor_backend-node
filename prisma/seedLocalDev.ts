@@ -69,10 +69,31 @@ async function main() {
     await prisma.ledgerAccount.create({ data: { accountType: 'PLATFORM' } });
   }
 
+  // Approved drivers, so logging in lands on IsleDash (/dashboard -> /isledash)
+  // and dispatch will offer them jobs. drivertesting@yahoo.com mirrors the
+  // production test login so the same email works locally.
+  for (const [email, name] of [
+    ['driver@islevendor.local', 'Local Driver'],
+    ['drivertesting@yahoo.com', 'Driver Testing'],
+  ] as const) {
+    const driver = await account(email, 'DRIVER', name);
+    if (driver.role !== 'DRIVER') await prisma.user.update({ where: { id: driver.id }, data: { role: 'DRIVER' } });
+    await prisma.driverProfile.upsert({
+      where: { userId: driver.id },
+      create: { userId: driver.id, homeParish: 'Kingston', zoneParishes: ['Kingston', 'St Andrew'], applicantStatus: 'APPROVED', isKycApproved: true },
+      update: { applicantStatus: 'APPROVED', isKycApproved: true },
+    });
+    if (!(await prisma.ledgerAccount.findFirst({ where: { userId: driver.id, accountType: 'DRIVER' } }))) {
+      await prisma.ledgerAccount.create({ data: { userId: driver.id, accountType: 'DRIVER' } });
+    }
+  }
+
   console.log(`Local accounts (password ${PASSWORD}):
   admin@islevendor.local     Superadmin (/admin)
   customer@islevendor.local  customer
-  shop@islevendor.local      store owner of "${shop.shopName}"`);
+  shop@islevendor.local      store owner of "${shop.shopName}"
+  driver@islevendor.local    approved driver (/isledash)
+  drivertesting@yahoo.com    approved driver (/isledash)`);
 }
 
 main()
