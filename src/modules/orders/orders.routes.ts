@@ -21,7 +21,8 @@ import {
   type DeliverySettings,
 } from '../../lib/deliveryOptions.js';
 import { effectiveFeeStructure, getIsleDashPricing, platformCommissionRate } from '../../lib/platformSettings.js';
-import { pricingToJson } from '../../lib/isleDashPricing.js';
+import { pricingToJsonWithMiles, splitIsleDashFee, type IsleDashPricing } from '../../lib/isleDashPricing.js';
+import { unitWeight, type ProductShippingDetails } from '../../lib/productShipping.js';
 import { CARD_FEE_PAID_BY, startCheckoutPayment } from '../payments/payments.service.js';
 import { requestOrigin } from '../payments/payments.routes.js';
 import { formatAddress, mapPinSchema } from '../../lib/customerAddress.js';
@@ -88,7 +89,7 @@ interface ResolvedLine {
   sellerName: string;
   seller: DeliverySettings;
   stockQuantity: number;
-  /** The whole line's weight (unit weight × quantity); products with none count as 0. */
+  /** The whole line's chargeable weight (unit × quantity, lib/productShipping.ts); products with none count as 0. */
   weightLb: Decimal;
   stock: { table: 'master_products' | 'shop_products'; id: string };
   goodsTotalJmd: Decimal;
@@ -99,9 +100,12 @@ interface ResolvedLine {
   itemFields: { storeListingId: string } | { shopProductId: string };
 }
 
-const lineWeight = (unitLb: Prisma.Decimal | null, quantity: number) => (unitLb === null ? new Decimal(0) : new Decimal(unitLb.toString()).times(quantity));
+type VolumetricSettings = Pick<IsleDashPricing, 'volumetricEnabled' | 'volumetricDivisor'>;
 
-async function resolveLine(db: Db, line: Line): Promise<ResolvedLine | null> {
+const lineWeight = (product: ProductShippingDetails, quantity: number, pricing: VolumetricSettings) =>
+  unitWeight(product, pricing).chargeableLb.times(quantity);
+
+async function resolveLine(db: Db, line: Line, pricing: VolumetricSettings): Promise<ResolvedLine | null> {
   if (line.kind === 'STORE') {
     const product = await findShopProduct(db, line);
     if (!product) return null;
@@ -121,7 +125,7 @@ async function resolveLine(db: Db, line: Line): Promise<ResolvedLine | null> {
       sellerName: product.shop.shopName,
       seller: product.shop,
       stockQuantity: product.stockQuantity,
-      weightLb: lineWeight(product.weightLb, line.quantity),
+      weightLb: lineWeight(product, line.quantity, pricing),
       stock: { table: 'shop_products', id: product.id },
       goodsTotalJmd: itemTotal.plus(platformCommissionJmd),
       wholesaleTotalJmd: new Decimal(0),
@@ -158,7 +162,7 @@ async function resolveLine(db: Db, line: Line): Promise<ResolvedLine | null> {
     sellerName: `${listing.store.storeName} (ships from ${warehouse.parish})`,
     seller: warehouse,
     stockQuantity: listing.masterProduct.stockQuantity,
-    weightLb: lineWeight(listing.masterProduct.weightLb, line.quantity),
+    weightLb: lineWeight(listing.masterProduct, line.quantity, pricing),
     stock: { table: 'master_products', id: listing.masterProductId },
     goodsTotalJmd: price.retailTotalJmd,
     wholesaleTotalJmd: price.wholesaleTotalJmd,
@@ -237,7 +241,7 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
     const isleDashPricing = await getIsleDashPricing(tx);
     const resolved: ResolvedLine[] = [];
     for (const line of input.items) {
-      const r = await resolveLine(tx, line);
+      const r = await resolveLine(tx, line, isleDashPricing);
       if (!r) throw new HttpError(404, 'An item in your cart is no longer available — refresh your cart');
       resolved.push(r);
     }
@@ -261,7 +265,10 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
 
       for (const lines of groupBy(sellerLines, (l) => l.orderKey).values()) {
         const fee = sum(unitFees.splice(0, unitsOf(lines)));
-        const driverFee = method === 'ISLEDASH' ? fee : new Decimal(0);
+        // An IsleDash fee is shared between the driver and IsleVendor at the
+        // admin's current split; the order keeps both parts.
+        const isleDashSplit = method === 'ISLEDASH' ? splitIsleDashFee(isleDashPricing, fee) : null;
+        const driverFee = isleDashSplit?.driverJmd ?? new Decimal(0);
         const sellerDeliveryFee = method === 'SELLER_DELIVERY' ? fee : new Decimal(0);
         const goodsTotal = sum(lines.map((l) => l.goodsTotalJmd));
 
@@ -277,6 +284,7 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
             wholesaleTotalJmd: sum(lines.map((l) => l.wholesaleTotalJmd)).toFixed(2),
             resellerMarginJmd: sum(lines.map((l) => l.resellerMarginJmd)).toFixed(2),
             driverFeeJmd: driverFee.toFixed(2),
+            isleDashCommissionJmd: (isleDashSplit?.platformJmd ?? new Decimal(0)).toFixed(2),
             sellerDeliveryFeeJmd: sellerDeliveryFee.toFixed(2),
             platformCommissionJmd: sum(lines.map((l) => l.platformCommissionJmd)).toFixed(2),
             deliveryMethod: method,
@@ -286,7 +294,7 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
             // Where the driver goes; not needed when the customer collects.
             deliveryLatitude: method === 'PICKUP' || !pin ? null : pin.latitude.toFixed(6),
             deliveryLongitude: method === 'PICKUP' || !pin ? null : pin.longitude.toFixed(6),
-            deliveryDistanceMiles: method === 'ISLEDASH' && isleDash.distanceMiles ? isleDash.distanceMiles.toFixed(2) : null,
+            deliveryDistanceKm: method === 'ISLEDASH' && isleDash.distanceKm ? isleDash.distanceKm.toFixed(2) : null,
             deliveryWeightLb: method === 'ISLEDASH' ? weightOf(lines).toFixed(2) : null,
             checkoutGroupId,
             items: {
@@ -319,7 +327,7 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
 // baseFeeJmd and extraItemPercent come first for older app versions.
 ordersRouter.get('/isledash-rate', async (_req, res, next) => {
   try {
-    res.json(pricingToJson(await getIsleDashPricing()));
+    res.json(pricingToJsonWithMiles(await getIsleDashPricing()));
   } catch (err) {
     next(err);
   }
@@ -355,7 +363,7 @@ ordersRouter.post('/quote', async (req, res, next) => {
   try {
     const { items, deliveryLocation } = quoteSchema.parse(req.body);
     const isleDashPricing = await getIsleDashPricing();
-    const resolved = await Promise.all(items.map((line) => resolveLine(prisma, line)));
+    const resolved = await Promise.all(items.map((line) => resolveLine(prisma, line, isleDashPricing)));
 
     const lines = items.map((line, i) => {
       const r = resolved[i];
@@ -419,7 +427,7 @@ const singleCheckoutSchema = lineSchema
 ordersRouter.post('/', requireAuth, requireRole(UserRole.CUSTOMER, UserRole.ADMIN), async (req, res, next) => {
   try {
     const { deliveryMethod, deliveryAddress, deliveryLocation, ...line } = singleCheckoutSchema.parse(req.body);
-    const resolved = await resolveLine(prisma, line);
+    const resolved = await resolveLine(prisma, line, await getIsleDashPricing());
     if (!resolved) throw new HttpError(404, line.kind === 'STORE' ? 'Product not found or inactive' : 'Listing not found or inactive');
 
     const [order] = await placeCheckout(req.user!.sub, {

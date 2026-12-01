@@ -7,20 +7,23 @@ import { env } from '../env.js';
 const SETTINGS_ID = 'default';
 
 // What the migrations seed; used if the row is ever missing so checkout
-// never fails for want of a settings row. Price per mile 0: a flat fee.
+// never fails for want of a settings row. Price per km 0: a flat fee.
 const DEFAULT_ISLEDASH_PRICING: IsleDashPricing = {
   baseFeeJmd: new Decimal(300),
-  includedMiles: new Decimal(0),
-  perMileJmd: new Decimal(0),
+  includedKm: new Decimal(0),
+  perKmJmd: new Decimal(0),
   minFeeJmd: new Decimal(0),
   maxFeeJmd: null,
-  maxMiles: null,
+  maxKm: null,
   extraItemPercent: 50,
   fallbackFeeJmd: new Decimal(300),
   roadAdjustPercent: 30,
   includedWeightLb: new Decimal(0),
   perPoundJmd: new Decimal(0),
   maxWeightLb: null,
+  volumetricEnabled: false,
+  volumetricDivisor: new Decimal(139),
+  driverSharePercent: 100,
 };
 
 const dec = (v: Prisma.Decimal) => new Decimal(v.toString());
@@ -31,49 +34,58 @@ export async function getIsleDashPricing(db: PrismaClient | Prisma.TransactionCl
   if (!row) return DEFAULT_ISLEDASH_PRICING;
   return {
     baseFeeJmd: dec(row.isleDashBaseFeeJmd),
-    includedMiles: dec(row.isleDashIncludedMiles),
-    perMileJmd: dec(row.isleDashPerMileJmd),
+    includedKm: dec(row.isleDashIncludedKm),
+    perKmJmd: dec(row.isleDashPerKmJmd),
     minFeeJmd: dec(row.isleDashMinFeeJmd),
     maxFeeJmd: row.isleDashMaxFeeJmd === null ? null : dec(row.isleDashMaxFeeJmd),
-    maxMiles: row.isleDashMaxMiles === null ? null : dec(row.isleDashMaxMiles),
+    maxKm: row.isleDashMaxKm === null ? null : dec(row.isleDashMaxKm),
     extraItemPercent: row.isleDashExtraItemPercent,
     fallbackFeeJmd: dec(row.isleDashFallbackFeeJmd),
     roadAdjustPercent: row.isleDashRoadAdjustPercent,
     includedWeightLb: dec(row.isleDashIncludedWeightLb),
     perPoundJmd: dec(row.isleDashPerPoundJmd),
     maxWeightLb: row.isleDashMaxWeightLb === null ? null : dec(row.isleDashMaxWeightLb),
+    volumetricEnabled: row.isleDashVolumetricEnabled,
+    volumetricDivisor: dec(row.isleDashVolumetricDivisor),
+    driverSharePercent: row.isleDashDriverSharePercent,
   };
 }
 
 export interface IsleDashPricingInput {
   baseFeeJmd: number;
-  includedMiles: number;
-  perMileJmd: number;
+  includedKm: number;
+  perKmJmd: number;
   minFeeJmd: number;
   maxFeeJmd: number | null;
-  maxMiles: number | null;
+  maxKm: number | null;
   extraItemPercent: number;
   fallbackFeeJmd: number;
   roadAdjustPercent: number;
   includedWeightLb: number;
   perPoundJmd: number;
   maxWeightLb: number | null;
+  volumetricEnabled: boolean;
+  volumetricDivisor: number;
+  driverSharePercent: number;
 }
 
 export async function setIsleDashPricing(p: IsleDashPricingInput, updatedBy: string, db: PrismaClient | Prisma.TransactionClient = prisma) {
   const data = {
     isleDashBaseFeeJmd: p.baseFeeJmd,
-    isleDashIncludedMiles: p.includedMiles,
-    isleDashPerMileJmd: p.perMileJmd,
+    isleDashIncludedKm: p.includedKm,
+    isleDashPerKmJmd: p.perKmJmd,
     isleDashMinFeeJmd: p.minFeeJmd,
     isleDashMaxFeeJmd: p.maxFeeJmd,
-    isleDashMaxMiles: p.maxMiles,
+    isleDashMaxKm: p.maxKm,
     isleDashExtraItemPercent: p.extraItemPercent,
     isleDashFallbackFeeJmd: p.fallbackFeeJmd,
     isleDashRoadAdjustPercent: p.roadAdjustPercent,
     isleDashIncludedWeightLb: p.includedWeightLb,
     isleDashPerPoundJmd: p.perPoundJmd,
     isleDashMaxWeightLb: p.maxWeightLb,
+    isleDashVolumetricEnabled: p.volumetricEnabled,
+    isleDashVolumetricDivisor: p.volumetricDivisor,
+    isleDashDriverSharePercent: p.driverSharePercent,
     updatedBy,
   };
   return db.platformSetting.upsert({ where: { id: SETTINGS_ID }, create: { id: SETTINGS_ID, ...data }, update: data });

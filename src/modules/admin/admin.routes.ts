@@ -509,17 +509,20 @@ const money = z.number().min(0).max(100_000);
 const isleDashPricingSchema = z
   .object({
     baseFeeJmd: money,
-    includedMiles: z.number().min(0).max(500),
-    perMileJmd: money,
+    includedKm: z.number().min(0).max(800),
+    perKmJmd: money,
     minFeeJmd: money,
     maxFeeJmd: money.nullable(),
-    maxMiles: z.number().positive().max(500).nullable(),
+    maxKm: z.number().positive().max(800).nullable(),
     extraItemPercent: z.number().int().min(0).max(100),
     fallbackFeeJmd: money,
     roadAdjustPercent: z.number().int().min(0).max(200),
     includedWeightLb: z.number().min(0).max(10_000),
     perPoundJmd: money,
     maxWeightLb: z.number().positive().max(10_000).nullable(),
+    volumetricEnabled: z.boolean(),
+    volumetricDivisor: z.number().min(1).max(10_000),
+    driverSharePercent: z.number().int().min(0).max(100),
   })
   .partial()
   .strict();
@@ -542,7 +545,7 @@ adminRouter.put('/settings/isledash', async (req, res, next) => {
       const input = fullPricingSchema.parse({
         ...before,
         baseFeeJmd: Number(before.baseFeeJmd),
-        perMileJmd: Number(before.perMileJmd),
+        perKmJmd: Number(before.perKmJmd),
         minFeeJmd: Number(before.minFeeJmd),
         maxFeeJmd: before.maxFeeJmd === null ? null : Number(before.maxFeeJmd),
         fallbackFeeJmd: Number(before.fallbackFeeJmd),

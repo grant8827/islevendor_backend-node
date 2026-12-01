@@ -6,6 +6,7 @@ import { prisma } from '../../lib/prisma.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { HttpError } from '../../middleware/errorHandler.js';
 import { imageUrlSchema } from '../../lib/validation.js';
+import { productShippingSchema } from '../../lib/productShipping.js';
 import { createWithGeneratedSku } from '../../lib/sku.js';
 import { computeAffiliatePricing } from '../../lib/pricing.js';
 import { refundOrder } from '../ledger/ledger.service.js';
@@ -116,7 +117,7 @@ warehouseRouter.get('/vacancies', async (req, res, next) => {
   }
 });
 
-const createProductSchema = z.object({
+const createProductSchema = productShippingSchema.extend({
   warehouseId: z.string().uuid(),
   title: z.string().min(1),
   description: z.string().optional(),
@@ -131,8 +132,6 @@ const createProductSchema = z.object({
   // instructions, etc.
   productDetails: z.string().max(4000).optional(),
   stockQuantity: z.number().int().min(0).default(0),
-  // Pounds per unit, for IsleDash weight pricing; left out counts as 0.
-  weightLb: z.number().min(0).max(10_000).nullable().optional(),
   // images[0] is the main photo; the rest are gallery-only. SKU is no
   // longer taken from the seller — it's generated server-side below.
   images: z.array(imageUrlSchema).min(1),
@@ -163,6 +162,14 @@ warehouseRouter.post('/products', requireAuth, requireRole(UserRole.WAREHOUSE, U
           productDetails: input.productDetails,
           stockQuantity: input.stockQuantity,
           weightLb: input.weightLb ?? null,
+          packagingWeightLb: input.packagingWeightLb ?? null,
+          packageLengthIn: input.packageLengthIn ?? null,
+          packageWidthIn: input.packageWidthIn ?? null,
+          packageHeightIn: input.packageHeightIn ?? null,
+          packageType: input.packageType ?? null,
+          isFragile: input.isFragile ?? false,
+          isPerishable: input.isPerishable ?? false,
+          needsRefrigeration: input.needsRefrigeration ?? false,
           imageUrl: input.images[0],
           images: input.images,
         },
@@ -182,7 +189,7 @@ async function assertProductAccess(productId: string, user: NonNullable<Request[
   return product;
 }
 
-const updateProductSchema = z.object({
+const updateProductSchema = productShippingSchema.extend({
   title: z.string().min(1).optional(),
   description: z.string().nullable().optional(),
   category: z.string().min(1).optional(),
@@ -191,7 +198,6 @@ const updateProductSchema = z.object({
   condition: z.enum(['NEW', 'USED']).optional(),
   productDetails: z.string().max(4000).nullable().optional(),
   stockQuantity: z.number().int().min(0).optional(),
-  weightLb: z.number().min(0).max(10_000).nullable().optional(),
   images: z.array(imageUrlSchema).min(1).optional(),
   isActive: z.boolean().optional(),
 });

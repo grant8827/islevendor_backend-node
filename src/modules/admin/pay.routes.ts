@@ -505,8 +505,8 @@ export function registerPayRoutes(router: Router) {
         rows = payouts.map((p) => [p.createdAt.toISOString(), p.id, p.ledgerAccount.accountType, p.ledgerAccount.user?.email ?? 'IsleVendor', p.amountJmd.toFixed(2), p.status, p.channel, p.reference, p.providerTransactionId, p.providerFeeJmd?.toFixed(2), p.settledAt?.toISOString()]);
       } else {
         const orders = await prisma.order.findMany({ where: { createdAt: range, status: { notIn: ['AWAITING_PAYMENT', 'CANCELLED'] } }, orderBy: { createdAt: 'asc' } });
-        header = ['created_at', 'order_id', 'status', 'total_paid_jmd', 'platform_commission_jmd', 'driver_fee_jmd', 'seller_delivery_fee_jmd', 'wholesale_jmd', 'reseller_margin_jmd'];
-        rows = orders.map((o) => [o.createdAt.toISOString(), o.id, o.status, o.totalPaidJmd.toFixed(2), o.platformCommissionJmd.toFixed(2), o.driverFeeJmd.toFixed(2), o.sellerDeliveryFeeJmd.toFixed(2), o.wholesaleTotalJmd.toFixed(2), o.resellerMarginJmd.toFixed(2)]);
+        header = ['created_at', 'order_id', 'status', 'total_paid_jmd', 'platform_commission_jmd', 'driver_fee_jmd', 'isledash_commission_jmd', 'seller_delivery_fee_jmd', 'wholesale_jmd', 'reseller_margin_jmd'];
+        rows = orders.map((o) => [o.createdAt.toISOString(), o.id, o.status, o.totalPaidJmd.toFixed(2), o.platformCommissionJmd.toFixed(2), o.driverFeeJmd.toFixed(2), o.isleDashCommissionJmd.toFixed(2), o.sellerDeliveryFeeJmd.toFixed(2), o.wholesaleTotalJmd.toFixed(2), o.resellerMarginJmd.toFixed(2)]);
       }
 
       await recordAuditEvent(req, { action: 'pay.report_exported', targetType: 'report', targetId: type, metadata: { from: from.toISOString(), to: to.toISOString(), rows: rows.length } });

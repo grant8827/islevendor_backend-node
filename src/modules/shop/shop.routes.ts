@@ -10,6 +10,7 @@ import { mapPinSchema } from '../../lib/customerAddress.js';
 import { setSellerPin } from '../../lib/sellerLocation.js';
 import { APPROVED_SELLER, assertApprovedSeller, assertHasPayoutDetails } from '../../lib/eligibility.js';
 import { imageUrlSchema } from '../../lib/validation.js';
+import { productShippingSchema } from '../../lib/productShipping.js';
 import { createWithGeneratedSku } from '../../lib/sku.js';
 import { refundOrder } from '../ledger/ledger.service.js';
 
@@ -124,7 +125,7 @@ shopRouter.put('/:shopId/location', requireAuth, requireRole(UserRole.STORE, Use
   }
 });
 
-const createProductSchema = z.object({
+const createProductSchema = productShippingSchema.extend({
   shopId: z.string().uuid(),
   title: z.string().min(1),
   description: z.string().optional(),
@@ -133,8 +134,6 @@ const createProductSchema = z.object({
   discountPercent: z.number().int().min(0).max(90).default(0),
   isFeatured: z.boolean().default(false),
   stockQuantity: z.number().int().min(0).default(0),
-  // Pounds per unit, for IsleDash weight pricing; left out counts as 0.
-  weightLb: z.number().min(0).max(10_000).nullable().optional(),
   // images[0] is the main photo; the rest are gallery-only. SKU is no
   // longer taken from the seller — it's generated server-side below.
   images: z.array(imageUrlSchema).min(1),
@@ -159,6 +158,14 @@ shopRouter.post('/products', requireAuth, requireRole(UserRole.STORE, UserRole.A
           isFeatured: input.isFeatured,
           stockQuantity: input.stockQuantity,
           weightLb: input.weightLb ?? null,
+          packagingWeightLb: input.packagingWeightLb ?? null,
+          packageLengthIn: input.packageLengthIn ?? null,
+          packageWidthIn: input.packageWidthIn ?? null,
+          packageHeightIn: input.packageHeightIn ?? null,
+          packageType: input.packageType ?? null,
+          isFragile: input.isFragile ?? false,
+          isPerishable: input.isPerishable ?? false,
+          needsRefrigeration: input.needsRefrigeration ?? false,
           imageUrl: input.images[0],
           images: input.images,
         },
@@ -190,7 +197,7 @@ async function assertOwnsProduct(productId: string, userId: string, isAdmin: boo
   return product;
 }
 
-const updateProductSchema = z.object({
+const updateProductSchema = productShippingSchema.extend({
   title: z.string().min(1).optional(),
   description: z.string().nullable().optional(),
   category: z.string().min(1).optional(),
@@ -198,7 +205,6 @@ const updateProductSchema = z.object({
   discountPercent: z.number().int().min(0).max(90).optional(),
   isFeatured: z.boolean().optional(),
   stockQuantity: z.number().int().min(0).optional(),
-  weightLb: z.number().min(0).max(10_000).nullable().optional(),
   images: z.array(imageUrlSchema).min(1).optional(),
   isActive: z.boolean().optional(),
 });

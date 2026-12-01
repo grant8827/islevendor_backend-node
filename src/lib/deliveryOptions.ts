@@ -2,7 +2,7 @@ import { Decimal } from 'decimal.js';
 import { z } from 'zod';
 import type { DeliveryMethod, Prisma } from '@prisma/client';
 import { HttpError } from '../middleware/errorHandler.js';
-import { isleDashQuote, sellerPin, type IsleDashPricing, type IsleDashQuote, type MapPin } from './isleDashPricing.js';
+import { KM_PER_MILE, isleDashQuote, sellerPin, type IsleDashPricing, type IsleDashQuote, type MapPin } from './isleDashPricing.js';
 
 // How an order can reach the customer, and what each way costs. The
 // business that packs the order (a shop, or the warehouse behind a reseller
@@ -85,7 +85,9 @@ export interface DeliveryOption {
   detail: string | null;
   /** Whether the customer has to give a delivery address. */
   needsAddress: boolean;
-  /** IsleDash only: the road miles it was priced for; null when charged the fallback fee. */
+  /** IsleDash only: the road km it was priced for; null when charged the fallback fee. */
+  distanceKm: string | null;
+  /** distanceKm in miles, for app versions from before the switch to km. */
   distanceMiles: string | null;
   /** IsleDash only: the total pounds it was priced for. */
   weightLb: string | null;
@@ -126,7 +128,7 @@ export function requireRate(seller: DeliverySettings, method: DeliveryMethod, is
 function isleDashDetail(quote: IsleDashQuote): string | null {
   if (!quote.available) return null;
   const weight = quote.weightFeeJmd.greaterThan(0) ? ` · ${quote.weightLb.toDecimalPlaces(1).toString()} lb (+J$${quote.weightFeeJmd.toFixed(0)} for weight)` : '';
-  if (quote.distanceMiles) return `${quote.distanceMiles.toFixed(1)} mi from the seller${weight}`;
+  if (quote.distanceKm) return `${quote.distanceKm.toFixed(1)} km from the seller${weight}`;
   if (quote.missingPin === 'buyer') return `Standard fee${weight} — add a map pin to your address to price it by distance`;
   return `Standard fee${weight}`;
 }
@@ -144,7 +146,8 @@ export function deliveryOptionsFor(seller: DeliverySettings, isleDash: IsleDashQ
       extraItemFeeJmd: extraItemFee(rate).toFixed(2),
       detail,
       needsAddress: method !== 'PICKUP',
-      distanceMiles: method === 'ISLEDASH' && isleDash.distanceMiles ? isleDash.distanceMiles.toFixed(1) : null,
+      distanceKm: method === 'ISLEDASH' && isleDash.distanceKm ? isleDash.distanceKm.toFixed(1) : null,
+      distanceMiles: method === 'ISLEDASH' && isleDash.distanceKm ? isleDash.distanceKm.dividedBy(KM_PER_MILE).toFixed(1) : null,
       weightLb: method === 'ISLEDASH' ? isleDash.weightLb.toFixed(1) : null,
     };
   };

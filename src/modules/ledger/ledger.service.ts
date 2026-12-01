@@ -120,7 +120,12 @@ export async function creditOrderPayment(
   // rows against the same recipient would collide. Phase 4 (dispatch) must
   // split the driver's cut out of this combined balance into the driver's
   // own ledger account once a driver accepts the job.
-  const platformHeldAmount = new Decimal(order.driverFeeJmd.toString()).plus(order.platformCommissionJmd.toString()).toFixed(2);
+  // IsleVendor's share of an IsleDash fee (isleDashCommissionJmd) is held
+  // here too, and stays with the platform when the driver's part moves.
+  const platformHeldAmount = new Decimal(order.driverFeeJmd.toString())
+    .plus(order.platformCommissionJmd.toString())
+    .plus(order.isleDashCommissionJmd.toString())
+    .toFixed(2);
 
   // On a SELLER_DELIVERY order the business delivers it itself, so its own
   // delivery fee goes to whichever business packs it: the shop, or the

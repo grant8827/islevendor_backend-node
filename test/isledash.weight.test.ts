@@ -7,17 +7,20 @@ import { isleDashQuote, weightFee, type IsleDashPricing } from '../src/lib/isleD
 
 const pricing: IsleDashPricing = {
   baseFeeJmd: new Decimal(300),
-  includedMiles: new Decimal(0),
-  perMileJmd: new Decimal(0),
+  includedKm: new Decimal(0),
+  perKmJmd: new Decimal(0),
   minFeeJmd: new Decimal(0),
   maxFeeJmd: new Decimal(500),
-  maxMiles: null,
+  maxKm: null,
   extraItemPercent: 50,
   fallbackFeeJmd: new Decimal(300),
   roadAdjustPercent: 30,
   includedWeightLb: new Decimal(10),
   perPoundJmd: new Decimal(50),
   maxWeightLb: new Decimal(100),
+  volumetricEnabled: false,
+  volumetricDivisor: new Decimal(139),
+  driverSharePercent: 100,
 };
 const lb = (n: number) => new Decimal(n);
 
