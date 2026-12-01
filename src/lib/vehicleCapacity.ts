@@ -18,15 +18,19 @@ import { prisma } from './prisma.js';
 //                  with a cold box
 // Nothing recorded (older products without weights or sizes) fits any vehicle.
 
-export const VEHICLE_TYPES = ['MOTORCYCLE', 'SEDAN', 'SUV', 'CARGO_VAN', 'PICKUP_TRUCK', 'BOX_TRUCK', 'REFRIGERATED_VAN'] as const satisfies readonly DriverVehicleType[];
+export const VEHICLE_TYPES = ['MOTORCYCLE', 'SEDAN', 'WAGON', 'SUV', 'CARGO_VAN', 'BOX_TRUCK', 'PICKUP_TRUCK', 'REFRIGERATED_VAN'] as const satisfies readonly DriverVehicleType[];
+
+/** What a driver can pick when signing up or changing vehicle. The rest stay valid for drivers already on them. */
+export const SIGN_UP_VEHICLE_TYPES = ['MOTORCYCLE', 'SEDAN', 'WAGON', 'SUV', 'CARGO_VAN', 'BOX_TRUCK'] as const satisfies readonly DriverVehicleType[];
 
 export const VEHICLE_LABELS: Record<DriverVehicleType, string> = {
-  MOTORCYCLE: 'Motorcycle',
-  SEDAN: 'Car',
+  MOTORCYCLE: 'Motorbike',
+  SEDAN: 'Sedan',
+  WAGON: 'Wagon',
   SUV: 'SUV',
   CARGO_VAN: 'Van',
+  BOX_TRUCK: 'Truck',
   PICKUP_TRUCK: 'Pickup truck',
-  BOX_TRUCK: 'Box truck',
   REFRIGERATED_VAN: 'Refrigerated vehicle',
 };
 
@@ -50,6 +54,7 @@ const limits = (lb: number, l: number, w: number, h: number, refrigerated = fals
 export const DEFAULT_VEHICLE_LIMITS: Record<DriverVehicleType, VehicleLimits> = {
   MOTORCYCLE: limits(40, 20, 16, 16),
   SEDAN: limits(150, 40, 30, 20),
+  WAGON: limits(250, 60, 40, 28),
   SUV: limits(300, 48, 36, 30),
   CARGO_VAN: limits(1500, 96, 54, 48),
   PICKUP_TRUCK: limits(1200, 72, 60, 30),
@@ -94,6 +99,7 @@ export function vehicleLimitsToJson(all: Record<DriverVehicleType, VehicleLimits
   return VEHICLE_TYPES.map((t) => ({
     vehicleType: t,
     label: VEHICLE_LABELS[t],
+    signUp: (SIGN_UP_VEHICLE_TYPES as readonly string[]).includes(t),
     maxWeightLb: Number(all[t].maxWeightLb),
     maxLengthIn: Number(all[t].maxLengthIn),
     maxWidthIn: Number(all[t].maxWidthIn),

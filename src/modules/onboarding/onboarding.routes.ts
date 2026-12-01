@@ -10,6 +10,7 @@ import { trnSchema } from '../../lib/trn.js';
 import { PARISHES, type Parish } from '../../lib/parishes.js';
 import { verifyKycDocument, type DocumentExpectations, type KycDocumentType, type DocumentCheckResult } from '../../lib/ocrClient.js';
 import { recordAuditEvent } from '../../lib/audit.js';
+import { SIGN_UP_VEHICLE_TYPES } from '../../lib/vehicleCapacity.js';
 import {
   deleteDocument,
   documentKindsFor,
@@ -321,7 +322,7 @@ const driverSchema = accountSchema
     whatsappNumber: z.string().min(7),
     homeParish: parishSchema,
     homeTown: z.string().min(1),
-    vehicleType: z.enum(['MOTORCYCLE', 'SEDAN', 'SUV', 'CARGO_VAN', 'PICKUP_TRUCK', 'BOX_TRUCK', 'REFRIGERATED_VAN']),
+    vehicleType: z.enum(SIGN_UP_VEHICLE_TYPES),
     vehicleMake: z.string().min(1),
     vehicleModel: z.string().min(1),
     vehicleYear: z.coerce.number().int().min(1980).max(new Date().getFullYear() + 1),

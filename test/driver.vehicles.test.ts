@@ -99,7 +99,8 @@ describe('Drivers, vehicles, failed deliveries and Express (API)', () => {
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.limits.maxWeightLb, 120);
     assert.equal(res.body.limits.maxLengthIn, 40, 'a car’s 40 in, not the 90 typed');
-    assert.equal(res.body.vehicleTypes.length, 7);
+    assert.equal(res.body.vehicleTypes.length, 8);
+    assert.deepEqual(res.body.vehicleTypes.filter((t: any) => t.signUp).map((t: any) => t.label), ['Motorbike', 'Sedan', 'Wagon', 'SUV', 'Van', 'Truck']);
   });
 
   it('lets only an admin change vehicle limits, and audits it', async () => {

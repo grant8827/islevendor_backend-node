@@ -94,11 +94,14 @@ model User {
 // 2. DRIVER KYC PROFILES
 // ─────────────────────────────────────────────────────────────────────────
 
-// SEDAN is shown as "Car" and CARGO_VAN as "Van". What each can carry by
-// default is IsleDashVehicleLimit; a driver may give smaller real limits.
+// Sign-up offers Motorbike, Sedan, Wagon, SUV, Van (CARGO_VAN) and Truck
+// (BOX_TRUCK); PICKUP_TRUCK and REFRIGERATED_VAN stay for drivers already on
+// them. What each can carry by default is IsleDashVehicleLimit; a driver may
+// give smaller real limits.
 enum DriverVehicleType {
   MOTORCYCLE
   SEDAN
+  WAGON
   CARGO_VAN
   BOX_TRUCK
   SUV
