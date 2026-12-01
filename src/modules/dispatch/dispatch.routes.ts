@@ -609,6 +609,8 @@ const courierSchema = z.object({
     .max(500)
     .refine((u) => /^https?:\/\//i.test(u), { message: 'Use a web link (https://…)' })
     .nullish(),
+  // What the business paid the courier, for its shipping report.
+  courierCostJmd: z.number().min(0).max(1_000_000).nullish(),
 });
 
 // The business's own delivery, sent with an outside courier: who, and how
@@ -618,13 +620,18 @@ dispatchRouter.put('/orders/:id/courier', requireAuth, requireRole(UserRole.WARE
     const input = courierSchema.parse(req.body);
     const existing = await loadOrderForSeller(String(req.params.id), req.user!);
     if (existing.deliveryMethod !== 'SELLER_DELIVERY') throw new HttpError(409, 'Courier details are for orders you deliver yourself');
-    if (!['PACKING', 'READY_FOR_PICKUP'].includes(existing.status)) {
+    if (!['PACKING', 'READY_FOR_PICKUP', 'DELIVERED', 'DELIVERY_FAILED', 'RETURNED'].includes(existing.status)) {
       throw new HttpError(409, `Courier details can't be changed now (status: ${existing.status.replaceAll('_', ' ')})`);
     }
     const updated = await prisma.$transaction(async (tx) => {
       const order = await tx.order.update({
         where: { id: existing.id },
-        data: { courierName: input.courierName, trackingNumber: input.trackingNumber || null, trackingUrl: input.trackingUrl || null },
+        data: {
+          courierName: input.courierName,
+          trackingNumber: input.trackingNumber || null,
+          trackingUrl: input.trackingUrl || null,
+          ...(input.courierCostJmd !== undefined ? { courierCostJmd: input.courierCostJmd } : {}),
+        },
       });
       await logTrackingEvent(tx, existing.id, existing.status, {
         note: `Sent with ${input.courierName}${input.trackingNumber ? ` — tracking ${input.trackingNumber}` : ''}`,

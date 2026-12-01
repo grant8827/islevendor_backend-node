@@ -989,6 +989,8 @@ model Order {
   courierName             String?                @map("courier_name")
   trackingNumber          String?                @map("tracking_number")
   trackingUrl             String?                @map("tracking_url")
+  // What the business paid that courier (its own cost, for its shipping report).
+  courierCostJmd          Decimal?               @map("courier_cost_jmd") @db.Decimal(12, 2)
   status                  OrderStatus            @default(AWAITING_PAYMENT)
   deliveryAddress         String                 @map("delivery_address")
   proofOfDeliveryImageUrl String?                @map("proof_of_delivery_image_url")

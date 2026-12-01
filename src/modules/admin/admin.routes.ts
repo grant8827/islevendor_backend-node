@@ -11,6 +11,8 @@ import { automatedPayoutsEnabled, getIsleDashPricing, getPayoutTiming, setIsleDa
 import { pricingToJson } from '../../lib/isleDashPricing.js';
 import { loadZones, setZones, zonesSchema, zonesToJson } from '../../lib/isleDashZones.js';
 import { loadVehicleLimits, setVehicleLimits, vehicleLimitsSchema, vehicleLimitsToJson } from '../../lib/vehicleCapacity.js';
+import { adminReportCsv, adminReportQuerySchema, adminShippingReport, sendCsv } from '../../lib/shippingReports.js';
+import { env } from '../../env.js';
 import { approvePayout, checkWiPayPayout, settlePayout, submitPayoutToWiPay, withdrawPlatformBalance } from '../ledger/ledger.service.js';
 import { missingForAutomaticPayout, revealForPayout } from '../../lib/payoutAccounts.js';
 import { registerPayRoutes, FINANCIAL_AUDIT_FILTER } from './pay.routes.js';
@@ -612,6 +614,23 @@ adminRouter.put('/settings/isledash/vehicles', async (req, res, next) => {
       return after;
     });
     res.json(saved);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// The shipping report (lib/shippingReports.ts): totals, rates, averages and
+// breakdowns for the filtered orders, and a check that delivered IsleDash
+// orders paid their drivers. ?format=csv exports one row per order (audited).
+adminRouter.get('/reports/shipping', async (req, res, next) => {
+  try {
+    const q = adminReportQuerySchema.parse(req.query);
+    const { orders, ...report } = await adminShippingReport(q, { escrowReleaseOn: env.ENABLE_ESCROW_RELEASE });
+    if (q.format === 'csv') {
+      await recordAuditEvent(req, { action: 'shipping.report_exported', targetType: 'report', targetId: 'shipping', metadata: { from: report.range.from, to: report.range.to, rows: orders.length } });
+      return sendCsv(res, 'islevendor-shipping', report.range, adminReportCsv(orders));
+    }
+    res.json(report);
   } catch (err) {
     next(err);
   }

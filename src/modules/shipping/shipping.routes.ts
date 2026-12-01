@@ -12,6 +12,7 @@ import { perItemFees, shippingTotal } from '../../lib/deliveryOptions.js';
 import { PARISHES, PARISH_COORDS, canonicalParish, type Parish } from '../../lib/parishes.js';
 import { lineTraits, productShippingSchema, unitWeight } from '../../lib/productShipping.js';
 import { recordAuditEvent } from '../../lib/audit.js';
+import { sendCsv, vendorReportCsv, vendorReportQuerySchema, vendorShippingReport } from '../../lib/shippingReports.js';
 import {
   describeFreeShipping,
   freeShippingBlocker,
@@ -210,6 +211,22 @@ shippingRouter.put('/free-shipping/:kind/:id', requireAuth, async (req, res, nex
       metadata: { before: freeShippingRulesToJson(business), after: freeShippingRulesToJson(updated) },
     });
     res.json(await freeShippingView(updated, kind));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// A business's own shipping report (lib/shippingReports.ts): what delivery
+// cost it, by order and by product. Money, so for a warehouse: owner and
+// admins only. ?format=csv exports the orders.
+shippingRouter.get('/reports/:kind/:id', requireAuth, async (req, res, next) => {
+  try {
+    const { kind, id } = businessParams.parse(req.params);
+    const q = vendorReportQuerySchema.parse(req.query);
+    await loadBusiness({ kind, id }, req.user!, { adminOnly: true });
+    const report = await vendorShippingReport({ kind, id }, q);
+    if (q.format === 'csv') return sendCsv(res, `shipping-${kind}`, report.range, vendorReportCsv(report));
+    res.json(report);
   } catch (err) {
     next(err);
   }
