@@ -4,6 +4,8 @@ import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { prisma } from '../../lib/prisma.js';
 import { pinOf } from '../../lib/orderAccess.js';
 import { ITEMS_IN_ORDER, summarizeItems, toItemView } from '../../lib/orderItems.js';
+import { HttpError } from '../../middleware/errorHandler.js';
+import { DRIVER_VEHICLE_SELECT, driverVehicleSchema, effectiveLimits, loadVehicleLimits, vehicleLimitsToJson } from '../../lib/vehicleCapacity.js';
 
 export const driversRouter = Router();
 
@@ -99,7 +101,8 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
 
     const [inProgress, delivered] = await Promise.all([
       prisma.order.findMany({
-        where: { driverId: req.user!.sub, status: { in: ['READY_FOR_PICKUP', 'PICKED_UP'] } },
+        // DELIVERY_FAILED: the package still has to go back to the seller.
+        where: { driverId: req.user!.sub, status: { in: ['READY_FOR_PICKUP', 'PICKED_UP', 'DELIVERY_FAILED'] } },
         include,
         orderBy: { createdAt: 'asc' }, // oldest-accepted first — first in line to deliver
       }),
@@ -124,6 +127,13 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
       buyerName: o.customer.fullName,
       buyerPhone: o.customer.phoneNumber,
       driverFeeJmd: o.driverFeeJmd,
+      isExpress: o.isExpress,
+      deliveryParish: o.deliveryParish,
+      weightLb: o.deliveryWeightLb,
+      longestSideIn: o.packageLongestSideIn,
+      needsRefrigeration: o.needsRefrigeration,
+      deliveryFailureReason: o.deliveryFailureReason,
+      deliveryFailureNote: o.deliveryFailureNote,
       createdAt: o.createdAt,
       deliveredAt: o.deliveredAt,
       proofOfDeliveryImageUrl: o.proofOfDeliveryImageUrl,
@@ -135,6 +145,55 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
     });
 
     res.json({ inProgress: inProgress.map(normalize), delivered: delivered.map(normalize) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// The driver's vehicle and what it may carry (lib/vehicleCapacity.ts): what
+// they've said about it, their vehicle type's limits, and the limits that
+// apply — the smaller of the two.
+async function vehicleView(userId: string) {
+  const [profile, all] = await Promise.all([
+    prisma.driverProfile.findUnique({
+      where: { userId },
+      select: { ...DRIVER_VEHICLE_SELECT, vehicleMake: true, vehicleModel: true, vehicleYear: true, licensePlate: true },
+    }),
+    loadVehicleLimits(),
+  ]);
+  if (!profile) throw new HttpError(404, 'No driver profile');
+  const limits = effectiveLimits(profile, all);
+  const num = (v: { toString(): string } | null) => (v === null ? null : Number(v.toString()));
+  return {
+    vehicleType: profile.vehicleType,
+    vehicleMake: profile.vehicleMake,
+    vehicleModel: profile.vehicleModel,
+    vehicleYear: profile.vehicleYear,
+    licensePlate: profile.licensePlate,
+    hasColdBox: profile.hasColdBox,
+    vehicleMaxWeightLb: num(profile.vehicleMaxWeightLb),
+    vehicleMaxLengthIn: num(profile.vehicleMaxLengthIn),
+    vehicleMaxWidthIn: num(profile.vehicleMaxWidthIn),
+    vehicleMaxHeightIn: num(profile.vehicleMaxHeightIn),
+    limits: { maxWeightLb: num(limits.maxWeightLb), maxLengthIn: num(limits.maxLengthIn), maxWidthIn: num(limits.maxWidthIn), maxHeightIn: num(limits.maxHeightIn), refrigerated: limits.refrigerated },
+    vehicleTypes: vehicleLimitsToJson(all),
+  };
+}
+
+driversRouter.get('/me/vehicle', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
+  try {
+    res.json(await vehicleView(req.user!.sub));
+  } catch (err) {
+    next(err);
+  }
+});
+
+driversRouter.put('/me/vehicle', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
+  try {
+    const input = driverVehicleSchema.parse(req.body);
+    const updated = await prisma.driverProfile.updateMany({ where: { userId: req.user!.sub }, data: input });
+    if (updated.count === 0) throw new HttpError(404, 'No driver profile');
+    res.json(await vehicleView(req.user!.sub));
   } catch (err) {
     next(err);
   }

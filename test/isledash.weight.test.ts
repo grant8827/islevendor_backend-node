@@ -29,6 +29,8 @@ const pricing: IsleDashPricing = {
   heavyPackageLb: null,
   ruralSurchargeJmd: new Decimal(0),
   fuelSurchargePercent: new Decimal(0),
+  expressEnabled: false,
+  expressSurchargeJmd: new Decimal(0),
   zones: NO_ZONES,
 };
 const lb = (n: number) => new Decimal(n);

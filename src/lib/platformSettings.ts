@@ -33,6 +33,8 @@ const DEFAULT_ISLEDASH_PRICING: IsleDashPricing = {
   heavyPackageLb: null,
   ruralSurchargeJmd: new Decimal(0),
   fuelSurchargePercent: new Decimal(0),
+  expressEnabled: false,
+  expressSurchargeJmd: new Decimal(0),
   zones: NO_ZONES,
 };
 
@@ -66,6 +68,8 @@ export async function getIsleDashPricing(db: PrismaClient | Prisma.TransactionCl
     heavyPackageLb: row.isleDashHeavyPackageLb === null ? null : dec(row.isleDashHeavyPackageLb),
     ruralSurchargeJmd: dec(row.isleDashRuralSurchargeJmd),
     fuelSurchargePercent: dec(row.isleDashFuelSurchargePercent),
+    expressEnabled: row.isleDashExpressEnabled,
+    expressSurchargeJmd: dec(row.isleDashExpressSurchargeJmd),
     zones,
   };
 }
@@ -94,6 +98,8 @@ export interface IsleDashPricingInput {
   heavyPackageLb: number | null;
   ruralSurchargeJmd: number;
   fuelSurchargePercent: number;
+  expressEnabled: boolean;
+  expressSurchargeJmd: number;
 }
 
 export async function setIsleDashPricing(p: IsleDashPricingInput, updatedBy: string, db: PrismaClient | Prisma.TransactionClient = prisma) {
@@ -121,6 +127,8 @@ export async function setIsleDashPricing(p: IsleDashPricingInput, updatedBy: str
     isleDashHeavyPackageLb: p.heavyPackageLb,
     isleDashRuralSurchargeJmd: p.ruralSurchargeJmd,
     isleDashFuelSurchargePercent: p.fuelSurchargePercent,
+    isleDashExpressEnabled: p.expressEnabled,
+    isleDashExpressSurchargeJmd: p.expressSurchargeJmd,
     updatedBy,
   };
   return db.platformSetting.upsert({ where: { id: SETTINGS_ID }, create: { id: SETTINGS_ID, ...data }, update: data });

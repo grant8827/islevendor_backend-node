@@ -10,6 +10,7 @@ import { recordAuditEvent } from '../../lib/audit.js';
 import { automatedPayoutsEnabled, getIsleDashPricing, getPayoutTiming, setIsleDashPricing, setPayoutTiming } from '../../lib/platformSettings.js';
 import { pricingToJson } from '../../lib/isleDashPricing.js';
 import { loadZones, setZones, zonesSchema, zonesToJson } from '../../lib/isleDashZones.js';
+import { loadVehicleLimits, setVehicleLimits, vehicleLimitsSchema, vehicleLimitsToJson } from '../../lib/vehicleCapacity.js';
 import { approvePayout, checkWiPayPayout, settlePayout, submitPayoutToWiPay, withdrawPlatformBalance } from '../ledger/ledger.service.js';
 import { missingForAutomaticPayout, revealForPayout } from '../../lib/payoutAccounts.js';
 import { registerPayRoutes, FINANCIAL_AUDIT_FILTER } from './pay.routes.js';
@@ -532,6 +533,8 @@ const isleDashPricingSchema = z
     heavyPackageLb: z.number().positive().max(10_000).nullable(),
     ruralSurchargeJmd: money,
     fuelSurchargePercent: z.number().min(0).max(100),
+    expressEnabled: z.boolean(),
+    expressSurchargeJmd: money,
   })
   .partial()
   .strict();
@@ -564,6 +567,7 @@ adminRouter.put('/settings/isledash', async (req, res, next) => {
         oversizedSurchargeJmd: Number(before.oversizedSurchargeJmd),
         heavySurchargeJmd: Number(before.heavySurchargeJmd),
         ruralSurchargeJmd: Number(before.ruralSurchargeJmd),
+        expressSurchargeJmd: Number(before.expressSurchargeJmd),
         ...changes,
       });
       await setIsleDashPricing(input, req.user!.sub, tx);
@@ -578,6 +582,33 @@ adminRouter.put('/settings/isledash', async (req, res, next) => {
         },
         tx,
       );
+      return after;
+    });
+    res.json(saved);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// What each kind of vehicle can carry for IsleDash, unless its driver says
+// less (lib/vehicleCapacity.ts). PUT sets the types given; others keep theirs.
+// Audited with before and after.
+adminRouter.get('/settings/isledash/vehicles', async (_req, res, next) => {
+  try {
+    res.json(vehicleLimitsToJson(await loadVehicleLimits()));
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.put('/settings/isledash/vehicles', async (req, res, next) => {
+  try {
+    const rows = vehicleLimitsSchema.parse(req.body);
+    const saved = await prisma.$transaction(async (tx) => {
+      const before = vehicleLimitsToJson(await loadVehicleLimits(tx));
+      await setVehicleLimits(rows, tx);
+      const after = vehicleLimitsToJson(await loadVehicleLimits(tx));
+      await recordAuditEvent(req, { action: 'settings.vehicle_limits_changed', targetType: 'platform_settings', targetId: 'default', metadata: { before, after } }, tx);
       return after;
     });
     res.json(saved);

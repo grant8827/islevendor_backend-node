@@ -94,11 +94,16 @@ model User {
 // 2. DRIVER KYC PROFILES
 // ─────────────────────────────────────────────────────────────────────────
 
+// SEDAN is shown as "Car" and CARGO_VAN as "Van". What each can carry by
+// default is IsleDashVehicleLimit; a driver may give smaller real limits.
 enum DriverVehicleType {
   MOTORCYCLE
   SEDAN
   CARGO_VAN
   BOX_TRUCK
+  SUV
+  PICKUP_TRUCK
+  REFRIGERATED_VAN
 }
 
 enum DriverAvailability {
@@ -163,6 +168,13 @@ model DriverProfile {
   vehicleYear         Int?                @map("vehicle_year")
   licensePlate        String?             @map("license_plate")
   hasColdBox          Boolean             @default(false) @map("has_cold_box")
+  // The driver's own vehicle limits (lib/vehicleCapacity.ts). Null: the
+  // vehicle type's default. Never above that default — a driver can say
+  // their car carries less, not more.
+  vehicleMaxWeightLb  Decimal?            @map("vehicle_max_weight_lb") @db.Decimal(9, 2)
+  vehicleMaxLengthIn  Decimal?            @map("vehicle_max_length_in") @db.Decimal(7, 2)
+  vehicleMaxWidthIn   Decimal?            @map("vehicle_max_width_in") @db.Decimal(7, 2)
+  vehicleMaxHeightIn  Decimal?            @map("vehicle_max_height_in") @db.Decimal(7, 2)
   zoneParishes        String[]            @default([]) @map("zone_parishes")
   availability        DriverAvailability? @map("availability")
   payoutMethod        PayoutMethod?       @map("payout_method")
@@ -859,6 +871,15 @@ enum ProofOfDeliveryCheck {
   NOT_CHECKED
 }
 
+enum DeliveryFailureReason {
+  CUSTOMER_UNAVAILABLE
+  WRONG_ADDRESS
+  REFUSED
+  UNSAFE_LOCATION
+  DAMAGED
+  OTHER
+}
+
 enum OrderStatus {
   // Not in the original spec's enum: an order exists (stock is reserved) the
   // moment checkout starts, but it must not enter the warehouse's PACKING
@@ -869,6 +890,11 @@ enum OrderStatus {
   READY_FOR_PICKUP
   PICKED_UP
   DELIVERED
+  // The delivery couldn't be made (Order.deliveryFailureReason); the money
+  // stays held. The package goes back to the seller, who confirms it:
+  // RETURNED. A refund, if any, is then the existing refund flow.
+  DELIVERY_FAILED
+  RETURNED
   CANCELLED
   // Distinct from CANCELLED: money was actually collected and credited out
   // (ledger legs exist) before this order was reversed — see Refund below
@@ -911,61 +937,77 @@ model Order {
   // How it reaches the customer, chosen at checkout. Only ISLEDASH orders
   // go to drivers; the other two are completed by the seller (see
   // dispatch.routes.ts's POST /orders/:id/complete).
-  deliveryMethod          DeliveryMethod        @default(ISLEDASH) @map("delivery_method")
+  deliveryMethod          DeliveryMethod         @default(ISLEDASH) @map("delivery_method")
   // The seller's own delivery charge on a SELLER_DELIVERY order — paid to the
   // seller, unlike driverFeeJmd, which is held for an IsleDash driver. Zero
   // for every other method.
-  sellerDeliveryFeeJmd    Decimal               @default(0) @map("seller_delivery_fee_jmd") @db.Decimal(12, 2)
+  sellerDeliveryFeeJmd    Decimal                @default(0) @map("seller_delivery_fee_jmd") @db.Decimal(12, 2)
   // Orders for one seller placed in the same checkout share one shipping
   // charge — first item full, extras at the multi-item rate — split across
   // them; this ties them together. Null for orders placed one at a time.
-  checkoutGroupId         String?               @map("checkout_group_id") @db.Uuid
+  checkoutGroupId         String?                @map("checkout_group_id") @db.Uuid
   // The customer's map pin for this delivery (from their saved address or
   // phone at checkout), so the driver can navigate. Null: address text only.
-  deliveryLatitude        Decimal?              @map("delivery_latitude") @db.Decimal(9, 6)
-  deliveryLongitude       Decimal?              @map("delivery_longitude") @db.Decimal(9, 6)
+  deliveryLatitude        Decimal?               @map("delivery_latitude") @db.Decimal(9, 6)
+  deliveryLongitude       Decimal?               @map("delivery_longitude") @db.Decimal(9, 6)
   // Road miles an IsleDash order was priced for (lib/isleDashPricing.ts).
   // Null: charged the fallback fee, or not an IsleDash order.
-  deliveryDistanceMiles   Decimal?              @map("delivery_distance_miles") @db.Decimal(7, 2)
+  deliveryDistanceMiles   Decimal?               @map("delivery_distance_miles") @db.Decimal(7, 2)
   // Total pounds an IsleDash order was priced for. Null: not IsleDash.
-  deliveryWeightLb        Decimal?              @map("delivery_weight_lb") @db.Decimal(9, 2)
+  deliveryWeightLb        Decimal?               @map("delivery_weight_lb") @db.Decimal(9, 2)
   // Road km IsleDash priced this order for (replaces deliveryDistanceMiles,
   // which older orders keep).
-  deliveryDistanceKm      Decimal?              @map("delivery_distance_km") @db.Decimal(7, 2)
+  deliveryDistanceKm      Decimal?               @map("delivery_distance_km") @db.Decimal(7, 2)
   // IsleVendor's share of an IsleDash fee. The customer paid driverFeeJmd +
   // this; the driver gets driverFeeJmd on delivery (ledger.service.ts).
-  isleDashCommissionJmd   Decimal               @default(0) @map("isledash_commission_jmd") @db.Decimal(12, 2)
+  isleDashCommissionJmd   Decimal                @default(0) @map("isledash_commission_jmd") @db.Decimal(12, 2)
   // The parish IsleDash priced the delivery to (see lib/parishes.ts's
   // deliveryParish for how it's worked out), and the full IsleDash price
   // calculation at checkout — the rates and every charge — so later rate
   // changes can't alter what an order was charged or why.
-  deliveryParish          String?               @map("delivery_parish")
-  isleDashQuote           Json?                 @map("isledash_quote")
+  deliveryParish          String?                @map("delivery_parish")
+  isleDashQuote           Json?                  @map("isledash_quote")
   // Vendor-funded free shipping: the part of the delivery fee the business
   // pays instead of the customer. Comes off the business's own ledger leg;
   // the driver and IsleVendor still get the full fee (ledger.service.ts).
   // shippingFunding records how the fee was split and why.
-  vendorShippingJmd       Decimal               @default(0) @map("vendor_shipping_jmd") @db.Decimal(12, 2)
-  shippingFunding         Json?                 @map("shipping_funding")
-  status                  OrderStatus           @default(AWAITING_PAYMENT)
-  deliveryAddress         String                @map("delivery_address")
-  proofOfDeliveryImageUrl String?               @map("proof_of_delivery_image_url")
+  vendorShippingJmd       Decimal                @default(0) @map("vendor_shipping_jmd") @db.Decimal(12, 2)
+  shippingFunding         Json?                  @map("shipping_funding")
+  // What a driver's vehicle must handle (lib/vehicleCapacity.ts), from the
+  // items at checkout: the longest side of any package, and refrigeration.
+  // The weight is deliveryWeightLb.
+  packageLongestSideIn    Decimal?               @map("package_longest_side_in") @db.Decimal(7, 2)
+  needsRefrigeration      Boolean                @default(false) @map("needs_refrigeration")
+  // IsleDash Express: the customer paid the express surcharge; drivers see it.
+  isExpress               Boolean                @default(false) @map("is_express")
+  // A failed delivery: why, and what the driver or seller said.
+  deliveryFailureReason   DeliveryFailureReason? @map("delivery_failure_reason")
+  deliveryFailureNote     String?                @map("delivery_failure_note")
+  deliveryFailedAt        DateTime?              @map("delivery_failed_at") @db.Timestamptz
+  returnedAt              DateTime?              @map("returned_at") @db.Timestamptz
+  // The seller's own delivery by an outside courier: who, and how to track it.
+  courierName             String?                @map("courier_name")
+  trackingNumber          String?                @map("tracking_number")
+  trackingUrl             String?                @map("tracking_url")
+  status                  OrderStatus            @default(AWAITING_PAYMENT)
+  deliveryAddress         String                 @map("delivery_address")
+  proofOfDeliveryImageUrl String?                @map("proof_of_delivery_image_url")
   // What the driver says the proof photo shows, and backend-fastapi's look
   // at it: FLAGGED when it couldn't see the person or ID it should show
   // (the delivery still goes through; the seller and admin are told).
-  proofOfDeliveryType     ProofOfDeliveryType?  @map("proof_of_delivery_type")
-  proofOfDeliveryCheck    ProofOfDeliveryCheck? @map("proof_of_delivery_check")
-  proofOfDeliveryNote     String?               @map("proof_of_delivery_note")
+  proofOfDeliveryType     ProofOfDeliveryType?   @map("proof_of_delivery_type")
+  proofOfDeliveryCheck    ProofOfDeliveryCheck?  @map("proof_of_delivery_check")
+  proofOfDeliveryNote     String?                @map("proof_of_delivery_note")
   // When the driver actually marked it DELIVERED — distinct from createdAt
   // (order placement time). Powers the driver's Delivered tab and lets the
   // seller-side Orders view show when it landed, not just that it did.
-  deliveredAt             DateTime?             @map("delivered_at") @db.Timestamptz
+  deliveredAt             DateTime?              @map("delivered_at") @db.Timestamptz
   // WiPay's transaction for the payment that paid this order — shared by
   // every order paid in the same checkout.
-  wipayTransactionId      String?               @map("wipay_transaction_id")
+  wipayTransactionId      String?                @map("wipay_transaction_id")
   // The current payment attempt for this order (see CheckoutPayment).
-  checkoutPaymentId       String?               @map("checkout_payment_id") @db.Uuid
-  createdAt               DateTime              @default(now()) @map("created_at") @db.Timestamptz
+  checkoutPaymentId       String?                @map("checkout_payment_id") @db.Uuid
+  createdAt               DateTime               @default(now()) @map("created_at") @db.Timestamptz
 
   customer       User                 @relation("OrderCustomer", fields: [customerId], references: [id])
   driver         User?                @relation("OrderDriver", fields: [driverId], references: [id])
@@ -1363,6 +1405,10 @@ model PlatformSetting {
   isleDashHeavyPackageLb            Decimal? @map("isledash_heavy_package_lb") @db.Decimal(7, 2)
   isleDashRuralSurchargeJmd         Decimal  @default(0) @map("isledash_rural_surcharge_jmd") @db.Decimal(12, 2)
   isleDashFuelSurchargePercent      Decimal  @default(0) @map("isledash_fuel_surcharge_percent") @db.Decimal(5, 2)
+  // IsleDash Express: offered only when switched on and a driver who can
+  // carry the order is online near the seller; costs this much more per delivery.
+  isleDashExpressEnabled            Boolean  @default(false) @map("isledash_express_enabled")
+  isleDashExpressSurchargeJmd       Decimal  @default(0) @map("isledash_express_surcharge_jmd") @db.Decimal(12, 2)
   // How long a withdrawal usually takes to reach the owner's bank once
   // requested, in business days. Payouts are sent by hand (see the admin
   // Payouts queue), so this is IsleVendor's own promise, not a provider's.
@@ -1544,4 +1590,18 @@ model IsleDashParishRate {
 
   @@unique([parishA, parishB])
   @@map("isledash_parish_rates")
+}
+
+// What each vehicle type can carry unless its driver says less
+// (lib/vehicleCapacity.ts). Admin → Settings → Shipping.
+model IsleDashVehicleLimit {
+  vehicleType  DriverVehicleType @id @map("vehicle_type")
+  maxWeightLb  Decimal           @map("max_weight_lb") @db.Decimal(9, 2)
+  maxLengthIn  Decimal           @map("max_length_in") @db.Decimal(7, 2)
+  maxWidthIn   Decimal           @map("max_width_in") @db.Decimal(7, 2)
+  maxHeightIn  Decimal           @map("max_height_in") @db.Decimal(7, 2)
+  refrigerated Boolean           @default(false)
+  updatedAt    DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("isledash_vehicle_limits")
 }

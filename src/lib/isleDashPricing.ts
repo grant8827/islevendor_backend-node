@@ -67,6 +67,9 @@ export interface IsleDashPricing {
   heavyPackageLb: Decimal | null;
   ruralSurchargeJmd: Decimal;
   fuelSurchargePercent: Decimal;
+  /** IsleDash Express: offered when on and a fitting driver is nearby (orders.routes.ts); this much more per delivery. */
+  expressEnabled: boolean;
+  expressSurchargeJmd: Decimal;
   zones: IsleDashZones;
 }
 
@@ -289,6 +292,8 @@ export function pricingToJson(p: IsleDashPricing) {
     heavyPackageLb: p.heavyPackageLb === null ? null : Number(p.heavyPackageLb),
     ruralSurchargeJmd: money(p.ruralSurchargeJmd),
     fuelSurchargePercent: Number(p.fuelSurchargePercent),
+    expressEnabled: p.expressEnabled,
+    expressSurchargeJmd: money(p.expressSurchargeJmd),
   };
 }
 

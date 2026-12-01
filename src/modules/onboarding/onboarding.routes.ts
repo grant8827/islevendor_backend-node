@@ -321,7 +321,7 @@ const driverSchema = accountSchema
     whatsappNumber: z.string().min(7),
     homeParish: parishSchema,
     homeTown: z.string().min(1),
-    vehicleType: z.enum(['MOTORCYCLE', 'SEDAN', 'CARGO_VAN', 'BOX_TRUCK']),
+    vehicleType: z.enum(['MOTORCYCLE', 'SEDAN', 'SUV', 'CARGO_VAN', 'PICKUP_TRUCK', 'BOX_TRUCK', 'REFRIGERATED_VAN']),
     vehicleMake: z.string().min(1),
     vehicleModel: z.string().min(1),
     vehicleYear: z.coerce.number().int().min(1980).max(new Date().getFullYear() + 1),

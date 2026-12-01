@@ -31,6 +31,8 @@ const pricing: IsleDashPricing = {
   heavyPackageLb: new Decimal(50),
   ruralSurchargeJmd: new Decimal(500),
   fuelSurchargePercent: new Decimal(10),
+  expressEnabled: false,
+  expressSurchargeJmd: new Decimal(0),
   zones: {
     rural: new Set(['Portland']),
     unserved: new Set(['St. Thomas']),
