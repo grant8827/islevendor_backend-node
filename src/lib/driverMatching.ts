@@ -30,6 +30,7 @@ export async function driversForJob(seller: SellerRef, need: PackageNeeds, limit
           WHERE dp.is_online = TRUE
             AND dp.is_kyc_approved = TRUE
             AND dp.applicant_status <> 'REJECTED'
+            AND dp.suspended_at IS NULL
             AND dp.current_location IS NOT NULL
             AND ST_DWithin(dp.current_location::geography, ${point(Prisma.sql`s`)}::geography, ${DISPATCH_RADIUS_METERS})
           ORDER BY dp.current_location <-> ${point(Prisma.sql`s`)}
@@ -44,6 +45,7 @@ export async function driversForJob(seller: SellerRef, need: PackageNeeds, limit
           WHERE dp.is_online = TRUE
             AND dp.is_kyc_approved = TRUE
             AND dp.applicant_status <> 'REJECTED'
+            AND dp.suspended_at IS NULL
             AND dp.current_location IS NOT NULL
             AND ST_DWithin(dp.current_location::geography, ${point(Prisma.sql`w`)}::geography, ${DISPATCH_RADIUS_METERS})
           ORDER BY dp.current_location <-> ${point(Prisma.sql`w`)}

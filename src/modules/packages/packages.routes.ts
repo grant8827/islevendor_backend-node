@@ -517,15 +517,40 @@ async function scanPackage(driverId: string, code: string): Promise<ScanOutcome>
 packagesRouter.post('/dispatch/scan', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
   try {
     const input = scanSchema.parse(req.body ?? {});
-    const driverId = req.user!.sub;
-    if (!(await isEligibleDriver(req.user!))) throw new HttpError(403, 'Your driver account is not approved for deliveries yet');
+    if (!(await mayScan(req.user!))) throw new HttpError(403, 'Your driver account is not approved for deliveries yet');
+    const { status, body } = await performScan(req.user!.sub, input);
+    res.status(status).json(body);
+  } catch (err) {
+    next(err);
+  }
+});
 
+/**
+ * Whether a driver may scan: an approved driver, or a suspended one with a
+ * delivery already in hand — suspension stops new work, it doesn't strand a
+ * customer's parcel (Admin → Deliveries).
+ */
+export async function mayScan(user: AuthTokenPayload) {
+  if (await isEligibleDriver(user)) return true;
+  return (await prisma.order.count({ where: { driverId: user.sub, status: 'PICKED_UP' } })) > 0;
+}
+
+export type ScanInput = z.infer<typeof scanSchema>;
+export { scanSchema };
+
+/**
+ * One package scan, recorded — the scan endpoint and the app's offline sync
+ * (modules/driverApi) both come through here. A scan already recorded under
+ * the same clientEventId gets its first answer back.
+ */
+export async function performScan(driverId: string, input: ScanInput): Promise<{ status: number; body: Record<string, unknown> }> {
+  {
     if (input.clientEventId) {
       const earlier = await prisma.packageScanEvent.findUnique({ where: { actorId_clientEventId: { actorId: driverId, clientEventId: input.clientEventId } } });
       if (earlier) {
-        if (earlier.result === 'REJECTED') return res.status(409).json({ error: earlier.reason ?? 'This scan was rejected', replayed: true });
+        if (earlier.result === 'REJECTED') return { status: 409, body: { error: earlier.reason ?? 'This scan was rejected', replayed: true } };
         const pkg = earlier.packageId ? await prisma.orderPackage.findUnique({ where: { id: earlier.packageId } }) : null;
-        return res.json({ result: earlier.result, scanType: earlier.scanType, replayed: true, package: pkg && { id: pkg.id, trackingNumber: pkg.trackingNumber, sequence: pkg.sequence } });
+        return { status: 200, body: { result: earlier.result, scanType: earlier.scanType, replayed: true, package: pkg && { id: pkg.id, trackingNumber: pkg.trackingNumber, sequence: pkg.sequence } } };
       }
     }
 
@@ -549,11 +574,9 @@ packagesRouter.post('/dispatch/scan', requireAuth, requireRole(UserRole.DRIVER),
       const order = await prisma.order.findUniqueOrThrow({ where: { id: outcome.record.orderId } });
       emitPackages(order, { trackingNumber: (outcome.body.package as { trackingNumber: string }).trackingNumber, scanType: outcome.record.scanType });
     }
-    res.status(outcome.status).json(outcome.body);
-  } catch (err) {
-    next(err);
+    return { status: outcome.status, body: outcome.body };
   }
-});
+}
 
 // POST /api/dispatch/orders/:id/confirm-pickup — once every package is
 // scanned, the driver confirms they have them: packages and order PICKED_UP.

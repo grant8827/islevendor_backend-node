@@ -423,7 +423,7 @@ dispatchRouter.post('/orders/:id/complete', requireAuth, requireRole(UserRole.WA
 export const sellerOf = (order: Pick<Order, 'shopId' | 'warehouseId'>) => (order.shopId ? { shopId: order.shopId } : { warehouseId: order.warehouseId! });
 
 /** Live update to the seller's room and the customer — best-effort. */
-function notifyOrderUpdate(order: Pick<Order, 'id' | 'shopId' | 'warehouseId' | 'customerId'>, event: string, payload: Record<string, unknown>) {
+export function notifyOrderUpdate(order: Pick<Order, 'id' | 'shopId' | 'warehouseId' | 'customerId'>, event: string, payload: Record<string, unknown>) {
   try {
     const io = getSocketServer();
     io.to(order.shopId ? `shop_${order.shopId}` : `warehouse_${order.warehouseId}`).emit(event, { orderId: order.id, ...payload });
@@ -565,12 +565,15 @@ dispatchRouter.post('/orders/:id/assign', requireAuth, requireRole(UserRole.ADMI
   }
 });
 
-const PROGRESS = {
+export const PROGRESS = {
   EN_ROUTE_TO_PICKUP: { from: 'READY_FOR_PICKUP', note: 'Driver on the way to collect it' },
+  ARRIVED_AT_PICKUP: { from: 'READY_FOR_PICKUP', note: 'Driver at the pickup' },
   OUT_FOR_DELIVERY: { from: 'PICKED_UP', note: 'Out for delivery' },
   ARRIVING: { from: 'PICKED_UP', note: 'Driver arriving' },
+  ARRIVED_AT_CUSTOMER: { from: 'PICKED_UP', note: 'Driver at the door' },
 } as const;
-const progressSchema = z.object({ stage: z.enum(['EN_ROUTE_TO_PICKUP', 'OUT_FOR_DELIVERY', 'ARRIVING']) });
+export const PROGRESS_STAGES = ['EN_ROUTE_TO_PICKUP', 'ARRIVED_AT_PICKUP', 'OUT_FOR_DELIVERY', 'ARRIVING', 'ARRIVED_AT_CUSTOMER'] as const;
+const progressSchema = z.object({ stage: z.enum(PROGRESS_STAGES) });
 
 // The driver's progress between the statuses that move money: on the way to
 // the seller, out for delivery, arriving. Goes on the tracking timeline and
@@ -750,13 +753,13 @@ dispatchRouter.get('/orders/:id/candidates', requireAuth, requireRole(UserRole.A
     if (!order) throw new HttpError(404, 'Order not found');
     const applications = await prisma.deliveryApplication.findMany({
       where: { ...sellerOf(order), status: 'APPROVED' },
-      include: { driver: { select: { userId: true, isOnline: true, isKycApproved: true, applicantStatus: true, vehicleType: true, user: { select: { fullName: true, phoneNumber: true } } } } },
+      include: { driver: { select: { userId: true, isOnline: true, isKycApproved: true, applicantStatus: true, suspendedAt: true, vehicleType: true, user: { select: { fullName: true, phoneNumber: true } } } } },
     });
     const candidates = [];
     for (const a of applications) {
       const d = a.driver;
-      const approved = d.isKycApproved && d.applicantStatus !== 'REJECTED';
-      const problem = approved ? await driverFitProblem(d.userId, needsOfOrder(order)) : 'Not approved for deliveries';
+      const approved = d.isKycApproved && d.applicantStatus !== 'REJECTED' && !d.suspendedAt;
+      const problem = approved ? await driverFitProblem(d.userId, needsOfOrder(order)) : d.suspendedAt ? 'Suspended by IsleVendor' : 'Not approved for deliveries';
       candidates.push({ driverId: d.userId, name: d.user.fullName, phone: d.user.phoneNumber, vehicleType: d.vehicleType, isOnline: d.isOnline, canTake: problem === null, reason: problem });
     }
     candidates.sort((x, y) => Number(y.canTake) - Number(x.canTake) || Number(y.isOnline) - Number(x.isOnline));

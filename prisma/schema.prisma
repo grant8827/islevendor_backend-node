@@ -82,6 +82,7 @@ model User {
   refundsIssued        Refund[]             @relation("RefundInitiator")
   trackingEventsPosted OrderTrackingEvent[] @relation("TrackingEventPoster")
   packageScans         PackageScanEvent[]   @relation("PackageScanActor")
+  syncEvents           DriverSyncEvent[]    @relation("DriverSyncActor")
   deliveryProofs       DeliveryProof[]      @relation("DeliveryProofDriver")
   returnRequests       ReturnRequest[]      @relation("ReturnRequestCustomer")
   auditEvents          AuditEvent[]         @relation("AuditActor")
@@ -209,6 +210,10 @@ model DriverProfile {
 
   slaAcceptedAt   DateTime?       @map("sla_accepted_at") @db.Timestamptz
   applicantStatus ApplicantStatus @default(PENDING_REVIEW) @map("applicant_status")
+  // Suspended by IsleVendor (Admin → Deliveries): no jobs until reactivated.
+  suspendedAt     DateTime?       @map("suspended_at") @db.Timestamptz
+  suspendedReason String?         @map("suspended_reason")
+  suspendedBy     String?         @map("suspended_by") @db.Uuid
   // Public-facing "IV-DRV-XXXXXX" reference from the onboarding success
   // screen — nullable because drivers created before this field existed
   // (or seeded directly) never got one.
@@ -2005,4 +2010,25 @@ model ReturnRequest {
 
   @@index([status])
   @@map("return_requests")
+}
+
+// Events the IsleDash app recorded while offline and sent later
+// (modules/driverApi, POST /api/driver/deliveries/sync). The phone's own
+// event id makes a re-sent event count once; the result is what the app
+// was told the first time.
+model DriverSyncEvent {
+  id            String   @id @default(uuid()) @db.Uuid
+  actorId       String   @map("actor_id") @db.Uuid
+  clientEventId String   @map("client_event_id")
+  type          String
+  orderId       String?  @map("order_id") @db.Uuid
+  result        String
+  error         String?
+  occurredAt    DateTime @map("occurred_at") @db.Timestamptz
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  actor User @relation("DriverSyncActor", fields: [actorId], references: [id])
+
+  @@unique([actorId, clientEventId])
+  @@map("driver_sync_events")
 }
