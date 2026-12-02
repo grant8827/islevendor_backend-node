@@ -13,6 +13,7 @@ import { ordersRouter } from './modules/orders/orders.routes.js';
 import { ledgerRouter } from './modules/ledger/ledger.routes.js';
 import { dispatchRouter } from './modules/dispatch/dispatch.routes.js';
 import { packagesRouter } from './modules/packages/packages.routes.js';
+import { logisticsRouter } from './modules/logistics/logistics.routes.js';
 import { registerDispatchGateway } from './modules/dispatch/dispatch.gateway.js';
 import { authorizationRouter } from './modules/authorization/authorization.routes.js';
 import { deliveryRouter } from './modules/delivery/delivery.routes.js';
@@ -71,6 +72,7 @@ app.use('/api/ledger', ledgerRouter);
 app.use('/api/dispatch', dispatchRouter);
 // Shipment packages, labels and scans: /api/dispatch/... and /api/admin/...
 app.use('/api', packagesRouter);
+app.use('/api/logistics', logisticsRouter);
 app.use('/api/authorizations', authorizationRouter);
 app.use('/api/delivery-applications', deliveryRouter);
 app.use('/api/uploads', uploadsRouter);

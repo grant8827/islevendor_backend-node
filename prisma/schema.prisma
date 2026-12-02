@@ -321,6 +321,9 @@ model Warehouse {
   authorizations       ResellerAuthorization[]
   deliveryApplications DeliveryApplication[]
   vacancies            Vacancy[]
+  pickupLocations      PickupLocation[]
+  packagingTemplates   PackagingTemplate[]
+  courierProviders     CourierProvider[]
   houseStore           ResellerStore?          @relation("HouseStore")
   members              WarehouseMember[]
 
@@ -455,9 +458,13 @@ model MasterProduct {
   isActive                   Boolean          @default(true) @map("is_active")
   createdAt                  DateTime         @default(now()) @map("created_at") @db.Timestamptz
 
-  warehouse Warehouse              @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
-  listings  StoreListing[]
-  grants    ResellerProductGrant[]
+  warehouse        Warehouse       @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  // Where it's collected from, when not the business's default (PickupLocation).
+  pickupLocationId String?         @map("pickup_location_id") @db.Uuid
+  pickupLocation   PickupLocation? @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
+
+  listings StoreListing[]
+  grants   ResellerProductGrant[]
 
   @@map("master_products")
 }
@@ -700,6 +707,9 @@ model Shop {
   products             ShopProduct[]
   orders               Order[]
   deliveryApplications DeliveryApplication[]
+  pickupLocations      PickupLocation[]
+  packagingTemplates   PackagingTemplate[]
+  courierProviders     CourierProvider[]
 
   @@map("shops")
 }
@@ -742,7 +752,11 @@ model ShopProduct {
   isActive                   Boolean      @default(true) @map("is_active")
   createdAt                  DateTime     @default(now()) @map("created_at") @db.Timestamptz
 
-  shop       Shop            @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  shop             Shop            @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  // Where it's collected from, when not the shop's default (PickupLocation).
+  pickupLocationId String?         @map("pickup_location_id") @db.Uuid
+  pickupLocation   PickupLocation? @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
+
   orders     Order[]
   orderItems OrderItem[]
   ratings    ProductRating[]
@@ -1022,6 +1036,18 @@ model Order {
   deliveryCodeAttempts    Int                    @default(0) @map("delivery_code_attempts")
   deliveryCodeLockedAt    DateTime?              @map("delivery_code_locked_at") @db.Timestamptz
   deliveryCodeVerifiedAt  DateTime?              @map("delivery_code_verified_at") @db.Timestamptz
+  // Where and when the driver collects it (lib/pickups.ts). No location: the
+  // business's own address. A window in the future holds the offer to
+  // drivers until it opens (pickupOfferedAt records when it went out).
+  pickupLocationId        String?                @map("pickup_location_id") @db.Uuid
+  pickupWindowStart       DateTime?              @map("pickup_window_start") @db.Timestamptz
+  pickupWindowEnd         DateTime?              @map("pickup_window_end") @db.Timestamptz
+  pickupContactName       String?                @map("pickup_contact_name")
+  pickupContactPhone      String?                @map("pickup_contact_phone")
+  pickupNotes             String?                @map("pickup_notes")
+  pickupOfferedAt         DateTime?              @map("pickup_offered_at") @db.Timestamptz
+  // The business's own courier this went with (CourierProvider), if any.
+  courierProviderId       String?                @map("courier_provider_id") @db.Uuid
   status                  OrderStatus            @default(AWAITING_PAYMENT)
   deliveryAddress         String                 @map("delivery_address")
   proofOfDeliveryImageUrl String?                @map("proof_of_delivery_image_url")
@@ -1042,25 +1068,27 @@ model Order {
   checkoutPaymentId       String?                @map("checkout_payment_id") @db.Uuid
   createdAt               DateTime               @default(now()) @map("created_at") @db.Timestamptz
 
-  customer       User                 @relation("OrderCustomer", fields: [customerId], references: [id])
-  driver         User?                @relation("OrderDriver", fields: [driverId], references: [id])
-  resellerStore  ResellerStore?       @relation(fields: [resellerStoreId], references: [id])
-  warehouse      Warehouse?           @relation(fields: [warehouseId], references: [id])
-  shop           Shop?                @relation(fields: [shopId], references: [id])
-  storeListing   StoreListing?        @relation(fields: [storeListingId], references: [id])
-  shopProduct    ShopProduct?         @relation(fields: [shopProductId], references: [id])
-  ledgerTxns     LedgerTransaction[]
-  items          OrderItem[]
+  customer        User                 @relation("OrderCustomer", fields: [customerId], references: [id])
+  driver          User?                @relation("OrderDriver", fields: [driverId], references: [id])
+  resellerStore   ResellerStore?       @relation(fields: [resellerStoreId], references: [id])
+  warehouse       Warehouse?           @relation(fields: [warehouseId], references: [id])
+  shop            Shop?                @relation(fields: [shopId], references: [id])
+  storeListing    StoreListing?        @relation(fields: [storeListingId], references: [id])
+  shopProduct     ShopProduct?         @relation(fields: [shopProductId], references: [id])
+  ledgerTxns      LedgerTransaction[]
+  items           OrderItem[]
   // One per item the customer has rated (see ProductRating).
-  ratings        ProductRating[]
+  ratings         ProductRating[]
   // At most one — same one-row-per-order reasoning as rating above (the
   // orderId unique constraint on Refund makes this a true 1:1).
-  refund         Refund?
-  trackingEvents OrderTrackingEvent[]
-  paymentEvents  PaymentEvent[]
-  packages       OrderPackage[]
-  packageScans   PackageScanEvent[]
-  deliveryProof  DeliveryProof?
+  refund          Refund?
+  trackingEvents  OrderTrackingEvent[]
+  paymentEvents   PaymentEvent[]
+  packages        OrderPackage[]
+  packageScans    PackageScanEvent[]
+  deliveryProof   DeliveryProof?
+  pickupLocation  PickupLocation?      @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
+  courierProvider CourierProvider?     @relation(fields: [courierProviderId], references: [id], onDelete: SetNull)
 
   checkoutPayment CheckoutPayment? @relation(fields: [checkoutPaymentId], references: [id], onDelete: SetNull)
 
@@ -1782,4 +1810,120 @@ model DeliveryProof {
   driver User  @relation("DeliveryProofDriver", fields: [driverId], references: [id])
 
   @@map("delivery_proofs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// SELLER LOGISTICS (modules/logistics)
+// Each belongs to exactly one shop or warehouse (enforced in the service).
+// ─────────────────────────────────────────────────────────────────────────
+
+// Where drivers collect from. A business with none uses its own address.
+model PickupLocation {
+  id           String   @id @default(uuid()) @db.Uuid
+  shopId       String?  @map("shop_id") @db.Uuid
+  warehouseId  String?  @map("warehouse_id") @db.Uuid
+  name         String
+  contactName  String?  @map("contact_name")
+  phoneNumber  String?  @map("phone_number")
+  addressLine  String   @map("address_line")
+  community    String?
+  town         String?
+  parish       String
+  landmark     String?
+  latitude     Decimal? @db.Decimal(9, 6)
+  longitude    Decimal? @db.Decimal(9, 6)
+  openingHours String?  @map("opening_hours")
+  instructions String?
+  isDefault    Boolean  @default(false) @map("is_default")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  shop           Shop?           @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  warehouse      Warehouse?      @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  shopProducts   ShopProduct[]
+  masterProducts MasterProduct[]
+  orders         Order[]
+
+  @@index([shopId])
+  @@index([warehouseId])
+  @@map("pickup_locations")
+}
+
+// A box a business uses again and again; picking it fills in a package.
+model PackagingTemplate {
+  id            String      @id @default(uuid()) @db.Uuid
+  shopId        String?     @map("shop_id") @db.Uuid
+  warehouseId   String?     @map("warehouse_id") @db.Uuid
+  name          String
+  packageType   PackageType @map("package_type")
+  emptyWeightLb Decimal     @map("empty_weight_lb") @db.Decimal(7, 2)
+  lengthIn      Decimal     @map("length_in") @db.Decimal(7, 2)
+  widthIn       Decimal     @map("width_in") @db.Decimal(7, 2)
+  heightIn      Decimal     @map("height_in") @db.Decimal(7, 2)
+  innerLengthIn Decimal?    @map("inner_length_in") @db.Decimal(7, 2)
+  innerWidthIn  Decimal?    @map("inner_width_in") @db.Decimal(7, 2)
+  innerHeightIn Decimal?    @map("inner_height_in") @db.Decimal(7, 2)
+  maxWeightLb   Decimal?    @map("max_weight_lb") @db.Decimal(9, 2)
+  maxItems      Int?        @map("max_items")
+  categories    String[]    @default([])
+  handlingNote  String?     @map("handling_note")
+  isActive      Boolean     @default(true) @map("is_active")
+  createdAt     DateTime    @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  shop      Shop?      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  warehouse Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+
+  @@index([shopId])
+  @@index([warehouseId])
+  @@map("packaging_templates")
+}
+
+enum CourierRateMethod {
+  FIXED
+  WEIGHT
+  DISTANCE
+  PARISH
+  // Quoted by the courier each time; nothing to work out here.
+  CUSTOM
+}
+
+// An outside courier a business uses for its own deliveries. No courier API
+// is assumed: this keeps their details, how they charge, and a tracking
+// link pattern ("{tracking}" is replaced by the tracking number).
+model CourierProvider {
+  id                  String            @id @default(uuid()) @db.Uuid
+  shopId              String?           @map("shop_id") @db.Uuid
+  warehouseId         String?           @map("warehouse_id") @db.Uuid
+  companyName         String            @map("company_name")
+  contactName         String?           @map("contact_name")
+  phoneNumber         String?           @map("phone_number")
+  email               String?
+  website             String?
+  trackingUrlTemplate String?           @map("tracking_url_template")
+  rateMethod          CourierRateMethod @default(FIXED) @map("rate_method")
+  fixedFeeJmd         Decimal?          @map("fixed_fee_jmd") @db.Decimal(12, 2)
+  includedWeightLb    Decimal?          @map("included_weight_lb") @db.Decimal(9, 2)
+  perLbJmd            Decimal?          @map("per_lb_jmd") @db.Decimal(12, 2)
+  perKmJmd            Decimal?          @map("per_km_jmd") @db.Decimal(12, 2)
+  // { "Kingston": 800, "St. Ann": 1500 } for PARISH.
+  parishFees          Json?             @map("parish_fees")
+  parishes            String[]          @default([])
+  maxWeightLb         Decimal?          @map("max_weight_lb") @db.Decimal(9, 2)
+  maxLengthIn         Decimal?          @map("max_length_in") @db.Decimal(7, 2)
+  deliveryTime        String?           @map("delivery_time")
+  instructions        String?
+  isActive            Boolean           @default(true) @map("is_active")
+  isDefault           Boolean           @default(false) @map("is_default")
+  createdAt           DateTime          @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt           DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  shop      Shop?      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  warehouse Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  orders    Order[]
+
+  @@index([shopId])
+  @@index([warehouseId])
+  @@map("courier_providers")
 }

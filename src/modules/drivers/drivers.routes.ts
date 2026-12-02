@@ -97,6 +97,7 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
       resellerStore: { select: { storeName: true } },
       shop: { select: { shopName: true, addressLine: true, pickupAddress: true, parish: true } },
       warehouse: { select: { name: true, addressLine: true, parish: true } },
+      pickupLocation: true,
       // Each box to scan at pickup and at the door (lib/packages.ts).
       packages: {
         where: { status: { not: 'CANCELLED' } },
@@ -149,7 +150,27 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
       proofOfDeliveryCheck: o.proofOfDeliveryCheck,
       // Where to collect it.
       pickupFrom: o.shop ? o.shop.shopName : (o.warehouse?.name ?? null),
-      pickupAddress: o.shop ? `${o.shop.pickupAddress || o.shop.addressLine}, ${o.shop.parish}` : o.warehouse ? `${o.warehouse.addressLine}, ${o.warehouse.parish}` : null,
+      // The pickup location the seller chose (lib/logistics.ts), else its own address.
+      pickupAddress: o.pickupLocation
+        ? `${o.pickupLocation.name} — ${[o.pickupLocation.addressLine, o.pickupLocation.community, o.pickupLocation.town].filter(Boolean).join(', ')}, ${o.pickupLocation.parish}`
+        : o.shop
+          ? `${o.shop.pickupAddress || o.shop.addressLine}, ${o.shop.parish}`
+          : o.warehouse
+            ? `${o.warehouse.addressLine}, ${o.warehouse.parish}`
+            : null,
+      pickupLocation: o.pickupLocation && {
+        latitude: o.pickupLocation.latitude === null ? null : Number(o.pickupLocation.latitude),
+        longitude: o.pickupLocation.longitude === null ? null : Number(o.pickupLocation.longitude),
+        landmark: o.pickupLocation.landmark,
+        openingHours: o.pickupLocation.openingHours,
+        instructions: o.pickupLocation.instructions,
+      },
+      pickupWindowStart: o.pickupWindowStart,
+      pickupWindowEnd: o.pickupWindowEnd,
+      pickupContact: o.pickupContactName || o.pickupContactPhone || o.pickupLocation?.contactName || o.pickupLocation?.phoneNumber
+        ? { name: o.pickupContactName ?? o.pickupLocation?.contactName ?? null, phone: o.pickupContactPhone ?? o.pickupLocation?.phoneNumber ?? null }
+        : null,
+      pickupNotes: o.pickupNotes,
     });
 
     res.json({ inProgress: inProgress.map(normalize), delivered: delivered.map(normalize) });

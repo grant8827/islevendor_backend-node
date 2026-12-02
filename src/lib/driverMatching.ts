@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from './prisma.js';
 import { DRIVER_VEHICLE_SELECT, effectiveLimits, fitProblem, loadVehicleLimits, type PackageNeeds } from './vehicleCapacity.js';
 
@@ -14,7 +15,10 @@ const CANDIDATES = 100;
 
 export type SellerRef = { shopId: string } | { warehouseId: string };
 
-export async function driversForJob(seller: SellerRef, need: PackageNeeds, limit: number): Promise<string[]> {
+export async function driversForJob(seller: SellerRef, need: PackageNeeds, limit: number, at?: { latitude: number; longitude: number } | null): Promise<string[]> {
+  // Distances from the pickup location's pin when the job has one
+  // (lib/logistics.ts), otherwise from the business's own location.
+  const point = (table: Prisma.Sql) => (at ? Prisma.sql`ST_SetSRID(ST_MakePoint(${at.longitude}, ${at.latitude}), 4326)` : Prisma.sql`${table}.location`);
   const nearby =
     'shopId' in seller
       ? await prisma.$queryRaw<{ user_id: string }[]>`
@@ -27,8 +31,8 @@ export async function driversForJob(seller: SellerRef, need: PackageNeeds, limit
             AND dp.is_kyc_approved = TRUE
             AND dp.applicant_status <> 'REJECTED'
             AND dp.current_location IS NOT NULL
-            AND ST_DWithin(dp.current_location::geography, s.location::geography, ${DISPATCH_RADIUS_METERS})
-          ORDER BY dp.current_location <-> s.location
+            AND ST_DWithin(dp.current_location::geography, ${point(Prisma.sql`s`)}::geography, ${DISPATCH_RADIUS_METERS})
+          ORDER BY dp.current_location <-> ${point(Prisma.sql`s`)}
           LIMIT ${CANDIDATES}
         `
       : await prisma.$queryRaw<{ user_id: string }[]>`
@@ -41,8 +45,8 @@ export async function driversForJob(seller: SellerRef, need: PackageNeeds, limit
             AND dp.is_kyc_approved = TRUE
             AND dp.applicant_status <> 'REJECTED'
             AND dp.current_location IS NOT NULL
-            AND ST_DWithin(dp.current_location::geography, w.location::geography, ${DISPATCH_RADIUS_METERS})
-          ORDER BY dp.current_location <-> w.location
+            AND ST_DWithin(dp.current_location::geography, ${point(Prisma.sql`w`)}::geography, ${DISPATCH_RADIUS_METERS})
+          ORDER BY dp.current_location <-> ${point(Prisma.sql`w`)}
           LIMIT ${CANDIDATES}
         `;
   if (nearby.length === 0) return [];

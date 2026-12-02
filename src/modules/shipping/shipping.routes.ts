@@ -41,7 +41,7 @@ const previewSchema = productShippingSchema.extend({
 type Business = { kind: 'shop' | 'warehouse'; id: string };
 
 /** A shop its owner runs, or a warehouse the user works at (`adminOnly`: owner or admin). */
-async function loadBusiness(from: Business, user: NonNullable<Express.Request['user']>, { adminOnly = false } = {}) {
+export async function loadBusiness(from: Business, user: NonNullable<Express.Request['user']>, { adminOnly = false } = {}) {
   if (from.kind === 'warehouse') return (await assertWarehouseAccess(from.id, user, { adminOnly })).warehouse;
   const shop = await prisma.shop.findUnique({ where: { id: from.id } });
   if (!shop) throw new HttpError(404, 'Shop not found');
