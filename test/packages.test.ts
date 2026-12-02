@@ -1,6 +1,8 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import http from 'node:http';
+import { env } from '../src/env.js';
 import { acceptDriver, api, createDriver, createShop, createUser, prepareLabels, prisma, startServer, type TestServer, type TestUser } from './helpers.js';
 
 // Shipments and packages (lib/packages.ts, modules/packages/packages.routes.ts):
@@ -186,29 +188,147 @@ describe('shipment packages', () => {
     assert.ok(seen.body.scans.some((s: any) => s.latitude === 18.01));
   });
 
-  it('needs every package scanned at the door before delivery', async () => {
+  /** An order out for delivery: every package scanned and picked up. */
+  async function pickedUpOrder() {
     const { orderId, labels } = await readyOrder();
     for (const l of labels) await scan(driver, l.code);
-    await call('POST', `/dispatch/orders/${orderId}/confirm-pickup`, driver);
+    assert.equal((await call('POST', `/dispatch/orders/${orderId}/confirm-pickup`, driver)).status, 200);
+    return { orderId, labels };
+  }
+  const codeOf = async (orderId: string) => (await call('GET', '/orders/mine', customer)).body.find((o: any) => o.id === orderId).deliveryCode;
+  const png = () => `data:image/png;base64,${Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), randomBytes(600)]).toString('base64')}`;
+  const signed = (extra: Record<string, unknown> = {}) => ({ receivedByCustomer: true, signature: png(), signaturePoints: 120, statementVersion: '2026-12-02', confirmed: true, ...extra });
 
-    const proof = { proofOfDeliveryImageUrl: 'https://example.com/p.jpg', proofType: 'PACKAGE_WITH_RECIPIENT', confirmed: true };
-    const deliver = () => call('POST', `/dispatch/orders/${orderId}/delivered`, driver, proof);
+  it('gives the customer a code at pickup; the driver checks it at the door, then one signature delivers', async () => {
+    const { orderId, labels } = await pickedUpOrder();
+    const { code, locked } = await codeOf(orderId);
+    assert.match(code, /^\d{6}$/);
+    assert.equal(locked, false);
+    assert.equal(JSON.stringify((await call('GET', `/dispatch/orders/${orderId}/packages`, driver)).body).includes(code), false, 'the driver never sees it');
+
+    const verify = (c: string) => call('POST', `/dispatch/orders/${orderId}/verify-code`, driver, { code: c });
+    assert.match((await verify(code)).body.error, /Scan every package/);
     const at = await scan(driver, labels[0].code);
     assert.equal(at.body.scanType, 'DELIVERY');
-    const early = await deliver();
-    assert.equal(early.status, 409);
-    assert.match(early.body.error, new RegExp(labels[1].trackingNumber));
-
     await scan(driver, labels[1].code);
-    assert.equal((await deliver()).status, 200);
-    const packages = await prisma.orderPackage.findMany({ where: { orderId } });
-    assert.ok(packages.every((p) => p.status === 'DELIVERED' && p.deliveredAt));
+
+    // The old photo way is closed for orders with packages.
+    assert.equal((await call('POST', `/dispatch/orders/${orderId}/delivered`, driver, { proofOfDeliveryImageUrl: 'x.jpg', proofType: 'PACKAGE_WITH_ID', confirmed: true })).status, 409);
+    const complete = (body: Record<string, unknown>) => call('POST', `/dispatch/orders/${orderId}/complete-delivery`, driver, body);
+    assert.match((await complete(signed())).body.error, /code first/);
+
+    const wrong = code === '000000' ? '111111' : '000000';
+    const miss = await verify(wrong);
+    assert.equal(miss.status, 400);
+    assert.match(miss.body.error, /4 tries left/);
+    assert.equal((await verify(code)).body.verified, true);
+
+    assert.equal((await complete(signed({ signaturePoints: 0 }))).status, 400, 'an empty pad');
+    assert.equal((await complete(signed({ signature: 'data:image/png;base64,AAAA' }))).status, 400);
+    assert.equal((await complete(signed({ receivedByCustomer: false }))).status, 400, 'someone else needs a name');
+    const sig = png();
+    const done = await complete(signed({ receivedByCustomer: false, recipientName: 'Marcia (neighbour)', signature: sig }));
+    assert.equal(done.status, 200, JSON.stringify(done.body));
+    assert.match(done.body.receiptNumber, /^POD-ISD-\d{8}$/);
+
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: orderId }, include: { packages: true } });
+    assert.equal(order.status, 'DELIVERED');
+    assert.ok(order.packages.every((p) => p.status === 'DELIVERED' && p.deliveredAt));
+    assert.equal((await complete(signed())).status, 409, 'once');
     assert.equal((await scan(driver, labels[0].code)).status, 409, 'nothing left to scan');
 
+    // The receipt: everyone on the order; the signature only for the customer, seller and admins.
+    const receipt = await call('GET', `/dispatch/orders/${orderId}/proof-of-delivery`, customer);
+    assert.equal(receipt.status, 200);
+    assert.equal(receipt.body.recipientName, 'Marcia (neighbour)');
+    assert.equal(receipt.body.receivedByCustomer, false);
+    assert.equal(receipt.body.packageCount, 2);
+    assert.equal(receipt.body.codeVerified, true);
+    assert.equal(receipt.body.trackingNumbers.length, 2);
+    const image = await fetch(`${server.baseUrl}/api/dispatch/orders/${orderId}/proof-of-delivery/signature`, { headers: { Authorization: `Bearer ${owner.token}` } });
+    assert.equal(image.headers.get('content-type'), 'image/png');
+    assert.match(image.headers.get('cache-control') ?? '', /no-store/);
+    assert.equal((await call('GET', `/dispatch/orders/${orderId}/proof-of-delivery/signature`, driver)).status, 404);
+    assert.equal((await call('GET', `/dispatch/orders/${orderId}/proof-of-delivery`, await createUser('CUSTOMER'))).status, 404);
     const mine = (await call('GET', '/orders/mine', customer)).body.find((o: any) => o.id === orderId);
-    assert.equal(mine.packages.length, 2);
-    assert.equal(mine.packages[0].status, 'DELIVERED');
-    assert.equal(mine.packages[0].labelCodeHash, undefined);
+    assert.equal(mine.receiptNumber, done.body.receiptNumber);
+    assert.equal(mine.deliveryCode, null, 'no code once delivered');
+
+    // The same signature image can't sign for a second delivery.
+    const second = await pickedUpOrder();
+    for (const l of second.labels) await scan(driver, l.code);
+    await call('POST', `/dispatch/orders/${second.orderId}/verify-code`, driver, { code: (await codeOf(second.orderId)).code });
+    const reused = await call('POST', `/dispatch/orders/${second.orderId}/complete-delivery`, driver, signed({ signature: sig }));
+    assert.equal(reused.status, 409);
+    assert.match(reused.body.error, /already used/);
+  });
+
+  it('locks the code after five wrong tries until IsleVendor resets it', async () => {
+    const { orderId, labels } = await pickedUpOrder();
+    for (const l of labels) await scan(driver, l.code);
+    const { code } = await codeOf(orderId);
+    const wrong = code === '000000' ? '111111' : '000000';
+    const verify = (c: string) => call('POST', `/dispatch/orders/${orderId}/verify-code`, driver, { code: c });
+    for (let i = 0; i < 4; i++) assert.equal((await verify(wrong)).status, 400);
+    assert.equal((await verify(wrong)).status, 423);
+    assert.equal((await verify(code)).status, 423, 'even the right code, once locked');
+    assert.equal((await codeOf(orderId)).locked, true);
+    assert.ok(await prisma.auditEvent.findFirst({ where: { action: 'delivery.code_locked', targetId: orderId } }));
+
+    assert.equal((await call('POST', `/admin/orders/${orderId}/delivery-code/reset`, owner, { reason: 'Customer called' })).status, 403);
+    assert.equal((await call('POST', `/admin/orders/${orderId}/delivery-code/reset`, admin, { reason: 'Customer called; identity checked' })).status, 200);
+    const fresh = await codeOf(orderId);
+    assert.notEqual(fresh.code, code, 'a new code');
+    assert.equal((await verify(code)).status, 400, 'the old code no longer works');
+    assert.equal((await verify(fresh.code)).body.verified, true);
+  });
+
+  it('has the driver finish one customer’s delivery before starting the next', async () => {
+    const first = await pickedUpOrder();
+    const other = await createUser('CUSTOMER');
+    const second = await pickedUpOrder();
+    await prisma.order.update({ where: { id: second.orderId }, data: { customerId: other.id } });
+    await scan(driver, first.labels[0].code);
+    const blocked = await scan(driver, second.labels[0].code);
+    assert.equal(blocked.status, 409);
+    assert.match(blocked.body.error, /Finish the delivery to/);
+  });
+
+  it('lets the customer ask for the code again, once a minute', async () => {
+    const { orderId } = await pickedUpOrder();
+    assert.equal((await call('POST', `/dispatch/orders/${orderId}/delivery-code/resend`, customer)).status, 429, 'it was just sent');
+    await prisma.order.update({ where: { id: orderId }, data: { deliveryCodeSentAt: new Date(Date.now() - 120_000) } });
+    const again = await call('POST', `/dispatch/orders/${orderId}/delivery-code/resend`, customer);
+    assert.equal(again.status, 200);
+    assert.equal(again.body.texted, false, 'no text provider in tests');
+    assert.equal((await call('POST', `/dispatch/orders/${orderId}/delivery-code/resend`, driver)).status, 404);
+  });
+
+  it('texts the code through Twilio when it’s set up', async () => {
+    const texts: { auth: string | undefined; body: string }[] = [];
+    const fake = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        texts.push({ auth: req.headers.authorization, body });
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end('{"sid":"SM1"}');
+      });
+    });
+    await new Promise<void>((r) => fake.listen(18765, '127.0.0.1', r));
+    Object.assign(env, { TWILIO_ACCOUNT_SID: 'AC123', TWILIO_AUTH_TOKEN: 'secret', TWILIO_FROM: '+18765550000', TWILIO_API_BASE: 'http://127.0.0.1:18765' });
+    try {
+      await prisma.user.update({ where: { id: customer.id }, data: { phoneNumber: '876-555-0199' } });
+      const { orderId } = await pickedUpOrder();
+      assert.equal(texts.length, 1);
+      const sent = new URLSearchParams(texts[0].body);
+      assert.equal(sent.get('To'), '+18765550199');
+      assert.ok(sent.get('Body')!.includes((await codeOf(orderId)).code));
+      assert.equal(texts[0].auth, `Basic ${Buffer.from('AC123:secret').toString('base64')}`);
+    } finally {
+      Object.assign(env, { TWILIO_ACCOUNT_SID: undefined, TWILIO_AUTH_TOKEN: undefined, TWILIO_FROM: undefined, TWILIO_API_BASE: 'https://api.twilio.com' });
+      fake.close();
+    }
   });
 
   it('lets a held package block pickup until it’s sorted, or an admin takes it out', async () => {

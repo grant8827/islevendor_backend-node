@@ -47,6 +47,7 @@ import { PARISHES, canonicalParish, nearestParish, type Parish } from '../../lib
 import { CARD_FEE_PAID_BY, startCheckoutPayment } from '../payments/payments.service.js';
 import { requestOrigin } from '../payments/payments.routes.js';
 import { formatAddress, mapPinSchema } from '../../lib/customerAddress.js';
+import { customerCodeView } from '../../lib/deliveryCode.js';
 import { ITEMS_IN_ORDER, summarizeItems, toItemView } from '../../lib/orderItems.js';
 
 export const ordersRouter = Router();
@@ -763,6 +764,7 @@ ordersRouter.get('/mine', requireAuth, async (req, res, next) => {
         shop: { select: { shopName: true } },
         // Tracking numbers and where each box is — never label codes.
         packages: { where: { status: { not: 'CANCELLED' } }, orderBy: { sequence: 'asc' }, select: { trackingNumber: true, sequence: true, status: true, pickedUpAt: true, deliveredAt: true } },
+        deliveryProof: { select: { receiptNumber: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -781,6 +783,9 @@ ordersRouter.get('/mine', requireAuth, async (req, res, next) => {
           deliveryAddress: o.deliveryAddress,
           shipmentNumber: o.shipmentNumber,
           packages: o.packages,
+          // The code to give the driver at the door, while it's on the way.
+          deliveryCode: customerCodeView(o),
+          receiptNumber: o.deliveryProof?.receiptNumber ?? null,
           // Where an unpaid order's "Pay now" goes (the payment status page).
           checkoutPaymentId: o.checkoutPaymentId,
           sellerName: o.resellerStore?.storeName ?? o.shop?.shopName ?? null,

@@ -82,6 +82,7 @@ model User {
   refundsIssued        Refund[]             @relation("RefundInitiator")
   trackingEventsPosted OrderTrackingEvent[] @relation("TrackingEventPoster")
   packageScans         PackageScanEvent[]   @relation("PackageScanActor")
+  deliveryProofs       DeliveryProof[]      @relation("DeliveryProofDriver")
   auditEvents          AuditEvent[]         @relation("AuditActor")
   applicationMessages  ApplicationMessage[] @relation("ApplicationMessageSender")
   payoutAccount        PayoutAccount?
@@ -1011,6 +1012,16 @@ model Order {
   packageOverrideAt       DateTime?              @map("package_override_at") @db.Timestamptz
   packageOverrideBy       String?                @map("package_override_by") @db.Uuid
   packageOverrideReason   String?                @map("package_override_reason")
+  // The customer's delivery code (lib/deliveryCode.ts): given when the driver
+  // collects the packages, asked for at the door before the customer signs.
+  // The code itself isn't stored — it's worked out from a server secret and
+  // the version; resetting it moves the version on. Five wrong tries lock it.
+  deliveryCodeVersion     Int                    @default(0) @map("delivery_code_version")
+  deliveryCodeIssuedAt    DateTime?              @map("delivery_code_issued_at") @db.Timestamptz
+  deliveryCodeSentAt      DateTime?              @map("delivery_code_sent_at") @db.Timestamptz
+  deliveryCodeAttempts    Int                    @default(0) @map("delivery_code_attempts")
+  deliveryCodeLockedAt    DateTime?              @map("delivery_code_locked_at") @db.Timestamptz
+  deliveryCodeVerifiedAt  DateTime?              @map("delivery_code_verified_at") @db.Timestamptz
   status                  OrderStatus            @default(AWAITING_PAYMENT)
   deliveryAddress         String                 @map("delivery_address")
   proofOfDeliveryImageUrl String?                @map("proof_of_delivery_image_url")
@@ -1049,6 +1060,7 @@ model Order {
   paymentEvents  PaymentEvent[]
   packages       OrderPackage[]
   packageScans   PackageScanEvent[]
+  deliveryProof  DeliveryProof?
 
   checkoutPayment CheckoutPayment? @relation(fields: [checkoutPaymentId], references: [id], onDelete: SetNull)
 
@@ -1739,4 +1751,35 @@ model PackageScanEvent {
   @@index([packageId, createdAt])
   @@index([orderId, createdAt])
   @@map("package_scan_events")
+}
+
+// Proof of delivery (lib/deliveryCode.ts, modules/packages): the customer's
+// code was checked and the recipient signed once for every package. The
+// signature is kept here, never at a public URL; only the customer, the
+// seller and admins can see it. Written once, never changed.
+model DeliveryProof {
+  id                 String   @id @default(uuid()) @db.Uuid
+  orderId            String   @unique @map("order_id") @db.Uuid
+  // POD-ISD-00001258: on the receipt.
+  receiptNumber      String   @unique @map("receipt_number")
+  driverId           String   @map("driver_id") @db.Uuid
+  recipientName      String   @map("recipient_name")
+  // False: someone else took it, with the customer's code.
+  receivedByCustomer Boolean  @map("received_by_customer")
+  codeVerified       Boolean  @map("code_verified")
+  packageCount       Int      @map("package_count")
+  statementVersion   String   @map("statement_version")
+  statement          String
+  signaturePng       Bytes    @map("signature_png")
+  // The same signature image can't be used for two deliveries.
+  signatureSha256    String   @unique @map("signature_sha256")
+  signaturePoints    Int      @map("signature_points")
+  latitude           Decimal? @db.Decimal(9, 6)
+  longitude          Decimal? @db.Decimal(9, 6)
+  signedAt           DateTime @default(now()) @map("signed_at") @db.Timestamptz
+
+  order  Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  driver User  @relation("DeliveryProofDriver", fields: [driverId], references: [id])
+
+  @@map("delivery_proofs")
 }

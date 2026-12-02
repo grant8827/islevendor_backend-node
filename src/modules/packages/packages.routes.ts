@@ -14,6 +14,9 @@ import { driverFitProblem, needsOfOrder, VEHICLE_LABELS } from '../../lib/vehicl
 import { ITEMS_IN_ORDER, toItemView } from '../../lib/orderItems.js';
 import { claimJobForDriver } from '../dispatch/dispatch.gateway.js';
 import { loadOrderForSeller } from '../dispatch/dispatch.routes.js';
+import { releaseEscrowForOrder } from '../ledger/ledger.service.js';
+import { codeMatches, issueDeliveryCode, MAX_CODE_ATTEMPTS, RESEND_INTERVAL_SECONDS, sendDeliveryCode } from '../../lib/deliveryCode.js';
+import crypto from 'node:crypto';
 import {
   assertAll,
   ensureShipmentNumber,
@@ -93,6 +96,14 @@ async function shipmentView(order: Order, access: OrderAccess) {
     shipmentNumber: order.shipmentNumber,
     packages: packages.map((p) => packageView(p, access)),
     driver: await driverCard(order, access),
+    // Whether there's a delivery receipt yet.
+    hasProof: Boolean(await prisma.deliveryProof.count({ where: { orderId: order.id } })),
+    // The delivery code's state — never the code — for IsleVendor.
+    ...(access === 'ADMIN' && {
+      deliveryCode: order.deliveryCodeVersion
+        ? { attempts: order.deliveryCodeAttempts, locked: Boolean(order.deliveryCodeLockedAt), verified: Boolean(order.deliveryCodeVerifiedAt), sentAt: order.deliveryCodeSentAt }
+        : null,
+    }),
     ...(seller && {
       labelsAttachedAt: order.labelsAttachedAt,
       packedWeightLb: order.packedWeightLb === null ? null : Number(order.packedWeightLb),
@@ -479,6 +490,19 @@ async function scanPackage(driverId: string, code: string): Promise<ScanOutcome>
   // ── Delivery ──
   if (order.status === 'PICKED_UP' && order.driverId === driverId) {
     if (pkg.status === 'DELIVERY_SCAN_VERIFIED') return ok('DELIVERY', 'DUPLICATE', ['DELIVERY_SCAN_VERIFIED']);
+    // One customer at a time: a delivery started at someone else's door
+    // (a package scanned there, or their code taken) is finished first.
+    const started = await prisma.order.findFirst({
+      where: {
+        driverId,
+        status: 'PICKED_UP',
+        id: { not: order.id },
+        customerId: { not: order.customerId },
+        OR: [{ packages: { some: { status: 'DELIVERY_SCAN_VERIFIED' } } }, { deliveryCodeVerifiedAt: { not: null } }],
+      },
+      select: { customer: { select: { fullName: true } } },
+    });
+    if (started) return reject(409, `Finish the delivery to ${started.customer.fullName} before starting another one`, pkg, 'DELIVERY');
     if (pkg.status !== 'PICKED_UP') return reject(409, `This package wasn't picked up (${pkg.status.replaceAll('_', ' ').toLowerCase()})`, pkg, 'DELIVERY');
     const moved = await prisma.orderPackage.updateMany({ where: { id: pkg.id, status: 'PICKED_UP' }, data: { status: 'DELIVERY_SCAN_VERIFIED' } });
     return ok('DELIVERY', moved.count ? 'ACCEPTED' : 'DUPLICATE', ['DELIVERY_SCAN_VERIFIED']);
@@ -552,12 +576,15 @@ packagesRouter.post('/dispatch/orders/:id/confirm-pickup', requireAuth, requireR
       const moved = await tx.order.updateMany({ where: { id: orderId, driverId: req.user!.sub, status: 'READY_FOR_PICKUP' }, data: { status: 'PICKED_UP' } });
       if (moved.count === 0) throw new HttpError(409, 'This order was just picked up');
       await movePackages(tx, orderId, ['PICKUP_SCAN_VERIFIED'], 'PICKED_UP', { pickedUpAt: new Date() });
+      // The customer's delivery code, asked for at the door (lib/deliveryCode.ts).
+      await issueDeliveryCode(tx, orderId);
       await logTrackingEvent(tx, orderId, 'PICKED_UP', { note: `Picked up — ${count} ${count === 1 ? 'package' : 'packages'} scanned`, postedBy: req.user!.sub });
     });
 
     const io = getSocketServer();
     io.to(sellerRoom(order)).emit('ORDER_PICKED_UP', { orderId, driverId: req.user!.sub, packages: count });
     emitPackages(order);
+    await sendDeliveryCode(orderId).catch((err) => console.error('[delivery-code]', (err as Error).message));
     res.json(await driverOrderView(orderId));
   } catch (err) {
     next(err);
@@ -617,6 +644,241 @@ packagesRouter.post('/admin/packages/:id/cancel', requireAuth, requireRole(UserR
     });
     emitPackages(pkg.order);
     res.json(await shipmentView(pkg.order, 'ADMIN'));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ─── At the door: the code, then one signature ───────────────────────────
+
+/** An order the signed-in driver is delivering, every package scanned at the door. */
+async function orderAtDoor(orderId: string, driverId: string) {
+  if (!/^[0-9a-f-]{36}$/i.test(orderId)) throw new HttpError(404, 'Order not found');
+  const order = await prisma.order.findUnique({ where: { id: orderId } });
+  if (!order || order.driverId !== driverId) throw new HttpError(404, 'Order not found');
+  if (order.status !== 'PICKED_UP') throw new HttpError(409, `This order isn't out for delivery (status: ${order.status.replaceAll('_', ' ')})`);
+  const packages = await prisma.orderPackage.findMany({ where: { orderId } });
+  if (!packages.some(isActive)) throw new HttpError(409, 'This order has no packages — finish it with a photo instead');
+  assertAll(packages, ['DELIVERY_SCAN_VERIFIED'], 'Scan every package at the door first — not yet scanned');
+  if (order.deliveryCodeVersion === 0) throw new HttpError(409, 'This order has no delivery code — contact IsleVendor');
+  return { order, packages: packages.filter(isActive) };
+}
+
+const verifyCodeSchema = z.object({ code: z.string().trim().regex(/^\d{6}$/, 'The code is 6 digits') });
+
+// POST /api/dispatch/orders/:id/verify-code — the driver types in the code
+// the customer gives them. Five wrong tries lock it until IsleVendor resets
+// it; every miss is counted in one atomic step, so tries can't race past it.
+packagesRouter.post('/dispatch/orders/:id/verify-code', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
+  try {
+    const { code } = verifyCodeSchema.parse(req.body ?? {});
+    const { order } = await orderAtDoor(String(req.params.id), req.user!.sub);
+    if (order.deliveryCodeVerifiedAt) return res.json({ verified: true });
+    if (order.deliveryCodeLockedAt) throw new HttpError(423, 'Too many wrong codes — the code is locked. Call IsleVendor, or report a failed delivery.');
+
+    if (codeMatches(order, code)) {
+      await prisma.$transaction(async (tx) => {
+        await tx.order.updateMany({ where: { id: order.id, deliveryCodeVerifiedAt: null }, data: { deliveryCodeVerifiedAt: new Date() } });
+        await logTrackingEvent(tx, order.id, 'PICKED_UP', { note: 'At the door — delivery code checked', postedBy: req.user!.sub });
+      });
+      return res.json({ verified: true });
+    }
+
+    const missed = await prisma.order.updateMany({
+      where: { id: order.id, deliveryCodeAttempts: { lt: MAX_CODE_ATTEMPTS }, deliveryCodeLockedAt: null },
+      data: { deliveryCodeAttempts: { increment: 1 } },
+    });
+    const after = await prisma.order.findUniqueOrThrow({ where: { id: order.id } });
+    if (!missed.count || after.deliveryCodeAttempts >= MAX_CODE_ATTEMPTS) {
+      if (!after.deliveryCodeLockedAt) {
+        await prisma.$transaction(async (tx) => {
+          await tx.order.update({ where: { id: order.id }, data: { deliveryCodeLockedAt: new Date() } });
+          await logTrackingEvent(tx, order.id, 'PICKED_UP', { note: 'Delivery code locked after too many wrong tries', postedBy: req.user!.sub });
+          await recordAuditEvent(req, { action: 'delivery.code_locked', targetType: 'Order', targetId: order.id, metadata: { attempts: after.deliveryCodeAttempts } }, tx);
+        });
+        emitPackages(order, { codeLocked: true });
+      }
+      throw new HttpError(423, 'Too many wrong codes — the code is locked. Call IsleVendor, or report a failed delivery.');
+    }
+    const left = MAX_CODE_ATTEMPTS - after.deliveryCodeAttempts;
+    throw new HttpError(400, `That code isn't right — ${left} ${left === 1 ? 'try' : 'tries'} left`);
+  } catch (err) {
+    next(err);
+  }
+});
+
+export const DELIVERY_STATEMENT_VERSION = '2026-12-02';
+export const deliveryStatement = (count: number, shipment: string | null) =>
+  `I received ${count} ${count === 1 ? 'package' : 'packages'}${shipment ? ` for shipment ${shipment}` : ''} from IsleDash.`;
+
+const MAX_SIGNATURE_BYTES = 250_000;
+const completeSchema = z.object({
+  // Who took it: the customer, or someone they gave the code to.
+  receivedByCustomer: z.boolean(),
+  recipientName: z.string().trim().min(2, 'Enter the name of the person receiving it').max(120).optional(),
+  // A PNG of the signature pad, as a data URL.
+  signature: z.string().regex(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/, 'The signature must be a PNG image'),
+  // How many points the pad recorded: an untouched pad has none.
+  signaturePoints: z.number().int().min(10, 'The signature is empty — ask them to sign').max(100_000),
+  statementVersion: z.literal(DELIVERY_STATEMENT_VERSION, { message: 'Reload the page — the delivery statement changed' }),
+  confirmed: z.literal(true, { message: 'The recipient has to confirm they received the packages' }),
+  latitude: z.number().min(-90).max(90).optional(),
+  longitude: z.number().min(-180).max(180).optional(),
+});
+
+// POST /api/dispatch/orders/:id/complete-delivery — after the code, the
+// recipient signs once for every package. One transaction, once: packages
+// and order DELIVERED, the proof recorded, the driver's earnings released.
+packagesRouter.post('/dispatch/orders/:id/complete-delivery', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
+  try {
+    const input = completeSchema.parse(req.body ?? {});
+    const { order, packages } = await orderAtDoor(String(req.params.id), req.user!.sub);
+    if (!order.deliveryCodeVerifiedAt) throw new HttpError(409, 'Check the customer’s delivery code first');
+
+    const png = Buffer.from(input.signature.slice(input.signature.indexOf(',') + 1), 'base64');
+    if (png.length < 200 || png.length > MAX_SIGNATURE_BYTES || !png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+      throw new HttpError(400, 'The signature image isn’t valid — ask them to sign again');
+    }
+    const customer = await prisma.user.findUniqueOrThrow({ where: { id: order.customerId }, select: { fullName: true } });
+    const recipientName = input.receivedByCustomer ? customer.fullName : input.recipientName;
+    if (!recipientName) throw new HttpError(400, 'Enter the name of the person receiving it');
+    const sha = crypto.createHash('sha256').update(png).digest('hex');
+    if (await prisma.deliveryProof.findUnique({ where: { signatureSha256: sha } })) {
+      throw new HttpError(409, 'This signature was already used for another delivery — ask them to sign again');
+    }
+
+    const now = new Date();
+    const proof = await prisma.$transaction(async (tx) => {
+      const delivered = await tx.order.updateMany({ where: { id: order.id, driverId: req.user!.sub, status: 'PICKED_UP' }, data: { status: 'DELIVERED', deliveredAt: now } });
+      if (delivered.count === 0) throw new HttpError(409, 'This delivery was just completed');
+      await movePackages(tx, order.id, ['DELIVERY_SCAN_VERIFIED'], 'DELIVERED', { deliveredAt: now });
+      const p = await tx.deliveryProof.create({
+        data: {
+          orderId: order.id,
+          receiptNumber: `POD-${order.shipmentNumber ?? order.id.slice(0, 8).toUpperCase()}`,
+          driverId: req.user!.sub,
+          recipientName,
+          receivedByCustomer: input.receivedByCustomer,
+          codeVerified: true,
+          packageCount: packages.length,
+          statementVersion: input.statementVersion,
+          statement: deliveryStatement(packages.length, order.shipmentNumber),
+          signaturePng: png,
+          signatureSha256: sha,
+          signaturePoints: input.signaturePoints,
+          latitude: input.latitude ?? null,
+          longitude: input.longitude ?? null,
+          signedAt: now,
+        },
+      });
+      const who = input.receivedByCustomer ? 'the customer' : `${recipientName} for the customer`;
+      await logTrackingEvent(tx, order.id, 'DELIVERED', { note: `Delivered — code checked, signed by ${who}`, postedBy: req.user!.sub });
+      await releaseEscrowForOrder(tx, order.id);
+      return p;
+    });
+
+    const io = getSocketServer();
+    io.to(sellerRoom(order)).emit('ORDER_DELIVERED', { orderId: order.id, deliveredAt: now, receiptNumber: proof.receiptNumber });
+    io.to(userRoom(order.customerId)).emit('ORDER_DELIVERED', { orderId: order.id });
+    emitPackages(order);
+    res.json({ delivered: true, receiptNumber: proof.receiptNumber });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/dispatch/orders/:id/proof-of-delivery — the receipt, for anyone
+// on the order. The recipient's name only for the customer, the seller and
+// admins; never a phone number, address or ID.
+packagesRouter.get('/dispatch/orders/:id/proof-of-delivery', requireAuth, async (req, res, next) => {
+  try {
+    const { order, access } = await assertOrderAccess(String(req.params.id), req.user!);
+    const proof = await prisma.deliveryProof.findUnique({ where: { orderId: order.id } });
+    if (!proof) throw new HttpError(404, 'This order has no proof of delivery yet');
+    const [packages, driver, seller] = await Promise.all([
+      prisma.orderPackage.findMany({ where: { orderId: order.id, status: { not: 'CANCELLED' } }, orderBy: { sequence: 'asc' }, select: { trackingNumber: true, pickedUpAt: true } }),
+      prisma.driverProfile.findUnique({ where: { userId: proof.driverId }, select: { referenceId: true, user: { select: { fullName: true } } } }),
+      order.shopId
+        ? prisma.shop.findUnique({ where: { id: order.shopId }, select: { shopName: true } }).then((s) => s?.shopName ?? null)
+        : prisma.warehouse.findUnique({ where: { id: order.warehouseId! }, select: { name: true } }).then((w) => w?.name ?? null),
+    ]);
+    const named = access !== 'RESELLER';
+    res.json({
+      receiptNumber: proof.receiptNumber,
+      orderId: order.id,
+      shipmentNumber: order.shipmentNumber,
+      seller,
+      packageCount: proof.packageCount,
+      trackingNumbers: packages.map((p) => p.trackingNumber),
+      driver: { name: driver?.user.fullName ?? null, reference: driver?.referenceId ?? null },
+      pickedUpAt: packages.map((p) => p.pickedUpAt).filter(Boolean).sort()[0] ?? null,
+      deliveredAt: proof.signedAt,
+      recipientName: named ? proof.recipientName : null,
+      receivedByCustomer: proof.receivedByCustomer,
+      codeVerified: proof.codeVerified,
+      signatureCaptured: true,
+      photoCaptured: false,
+      statement: proof.statement,
+      // The signature image is for the customer, the seller and admins.
+      signatureAvailable: ['ADMIN', 'CUSTOMER', 'SHOP', 'WAREHOUSE'].includes(access),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/dispatch/orders/:id/proof-of-delivery/signature — the signature
+// image itself, never cached, for the customer, the seller and admins.
+packagesRouter.get('/dispatch/orders/:id/proof-of-delivery/signature', requireAuth, async (req, res, next) => {
+  try {
+    const { order, access } = await assertOrderAccess(String(req.params.id), req.user!);
+    if (!['ADMIN', 'CUSTOMER', 'SHOP', 'WAREHOUSE'].includes(access)) throw new HttpError(404, 'Not found');
+    const proof = await prisma.deliveryProof.findUnique({ where: { orderId: order.id }, select: { signaturePng: true } });
+    if (!proof) throw new HttpError(404, 'Not found');
+    res.set({ 'Content-Type': 'image/png', 'Cache-Control': 'private, no-store', 'Content-Disposition': 'inline' });
+    res.send(Buffer.from(proof.signaturePng));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/dispatch/orders/:id/delivery-code/resend — the customer asks for
+// their code again (by text when texts are set up; it's always on their
+// order page). At most once a minute.
+packagesRouter.post('/dispatch/orders/:id/delivery-code/resend', requireAuth, async (req, res, next) => {
+  try {
+    const { order, access } = await assertOrderAccess(String(req.params.id), req.user!);
+    if (access !== 'CUSTOMER') throw new HttpError(404, 'Order not found');
+    if (order.status !== 'PICKED_UP' || order.deliveryCodeVersion === 0) throw new HttpError(409, 'There’s no delivery code for this order right now');
+    if (order.deliveryCodeLockedAt) throw new HttpError(423, 'The code is locked after too many wrong tries — contact IsleVendor');
+    if (order.deliveryCodeSentAt && Date.now() - order.deliveryCodeSentAt.getTime() < RESEND_INTERVAL_SECONDS * 1000) {
+      throw new HttpError(429, 'Wait a minute before asking again');
+    }
+    res.json(await sendDeliveryCode(order.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/admin/orders/:id/delivery-code/reset — after a lock, or a code
+// the customer says they never got: a new code (the old one stops working),
+// tries back to zero, sent to the customer. The reason goes in the audit log.
+packagesRouter.post('/admin/orders/:id/delivery-code/reset', requireAuth, requireRole(UserRole.ADMIN), async (req, res, next) => {
+  try {
+    const { reason } = adminReasonSchema.parse(req.body ?? {});
+    const { order } = await assertOrderAccess(String(req.params.id), req.user!);
+    if (order.status !== 'PICKED_UP' || order.deliveryCodeVersion === 0) throw new HttpError(409, 'This order has no delivery code to reset');
+    await prisma.$transaction(async (tx) => {
+      await tx.order.update({
+        where: { id: order.id },
+        data: { deliveryCodeVersion: { increment: 1 }, deliveryCodeAttempts: 0, deliveryCodeLockedAt: null, deliveryCodeVerifiedAt: null, deliveryCodeIssuedAt: new Date() },
+      });
+      await recordAuditEvent(req, { action: 'delivery.code_reset', targetType: 'Order', targetId: order.id, metadata: { reason, previousAttempts: order.deliveryCodeAttempts, wasLocked: Boolean(order.deliveryCodeLockedAt) } }, tx);
+      await logTrackingEvent(tx, order.id, 'PICKED_UP', { note: 'IsleVendor sent the customer a new delivery code', postedBy: req.user!.sub });
+    });
+    const { texted } = await sendDeliveryCode(order.id);
+    emitPackages(order);
+    res.json({ reset: true, texted });
   } catch (err) {
     next(err);
   }

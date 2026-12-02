@@ -149,8 +149,11 @@ dispatchRouter.post('/orders/:id/delivered', requireAuth, requireRole(UserRole.D
       throw new HttpError(409, `This order can't be marked delivered (status: ${order.status.replaceAll('_', ' ')}) — scan the label when you collect it first`);
     }
     // Every package scanned at the door (lib/packages.ts). Older orders have none.
-    const packages = await prisma.orderPackage.findMany({ where: { orderId: order.id } });
-    assertAll(packages, ['DELIVERY_SCAN_VERIFIED'], 'Scan every package at the door first — not yet scanned');
+    // Orders with packages finish with the customer's code and a signature
+    // (POST /dispatch/orders/:id/complete-delivery); older ones with a photo.
+    if (await prisma.orderPackage.count({ where: { orderId: order.id } })) {
+      throw new HttpError(409, 'Ask the customer for their delivery code, then have them sign');
+    }
 
     // backend-fastapi looks for the person or ID the photo should show. It
     // never blocks the delivery — a FLAGGED photo is for the seller and an
@@ -177,7 +180,6 @@ dispatchRouter.post('/orders/:id/delivered', requireAuth, requireRole(UserRole.D
       if (delivered.count === 0) {
         throw new HttpError(409, `This order can't be marked delivered (status: ${order.status.replaceAll('_', ' ')})`);
       }
-      await movePackages(tx, order.id, ['DELIVERY_SCAN_VERIFIED'], 'DELIVERED', { deliveredAt: new Date() });
       const flagged = photo.check === 'FLAGGED' ? ` — photo flagged for a look: ${photo.note}` : '';
       await logTrackingEvent(tx, order.id, 'DELIVERED', { note: `Delivered — photo of ${PROOF_LABELS[proofType]}${flagged}`, postedBy: req.user!.sub });
 

@@ -39,6 +39,8 @@ app.use(cors({ origin: corsOrigins, credentials: true }));
 // The raw bytes are kept alongside the parsed body: a webhook signature is
 // computed over exactly what was sent (see ledger.service.ts's
 // processWiPayPayoutWebhook), not over a re-serialised object.
+// A delivery signature (a PNG) is bigger than the usual JSON body.
+app.use('/api/dispatch/orders/:id/complete-delivery', express.json({ limit: '400kb' }));
 app.use(
   express.json({
     verify: (req, _res, buf) => {

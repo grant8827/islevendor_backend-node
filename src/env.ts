@@ -58,6 +58,13 @@ const envSchema = z.object({
   // Automated payouts through WiPay's withdrawal API (lib/wipayPayouts.ts).
   // Off by default; manual payouts work either way.
   ENABLE_AUTOMATED_PAYOUTS: booleanFromEnv,
+  // Text messages through Twilio (lib/sms.ts) — the customer's delivery
+  // code. Unset: no texts; the code shows on the customer's order page.
+  TWILIO_ACCOUNT_SID: optionalString(z.string()),
+  TWILIO_AUTH_TOKEN: optionalString(z.string()),
+  // The number or messaging-service sender texts come from, e.g. +18765550000.
+  TWILIO_FROM: optionalString(z.string()),
+  TWILIO_API_BASE: z.string().url().default('https://api.twilio.com'),
   // e.g. https://jmsb.wipayfinancial.com/wapi (sandbox) or https://jm.wipayfinancial.com/wapi (live)
   WIPAY_PAYOUT_API_URL: optionalString(z.string().url()),
   WIPAY_PAYOUT_API_KEY: optionalString(z.string()),
