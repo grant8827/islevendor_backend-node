@@ -735,12 +735,38 @@ export const deliveryStatement = (count: number, shipment: string | null) =>
   `I received ${count} ${count === 1 ? 'package' : 'packages'}${shipment ? ` for shipment ${shipment}` : ''} from IsleDash.`;
 
 const MAX_SIGNATURE_BYTES = 250_000;
+// The IsleDash app sends the pen strokes instead of a picture: each stroke a
+// list of [x, y] points on a width × height pad. The server draws them as an
+// SVG — only numbers go in, so nothing else can end up in the image.
+const strokesSchema = z.object({
+  width: z.number().positive().max(4000),
+  height: z.number().positive().max(4000),
+  strokes: z
+    .array(z.array(z.tuple([z.number().min(-10).max(4010), z.number().min(-10).max(4010)])).min(1).max(5000))
+    .min(1, 'The signature is empty — ask them to sign')
+    .max(200),
+});
+
+/** A signature's strokes as a small SVG image (lines only). */
+export function signatureSvg({ width, height, strokes }: z.infer<typeof strokesSchema>): Buffer {
+  const r = (n: number) => Math.round(n * 10) / 10;
+  const paths = strokes
+    .map((s) => (s.length === 1 ? `M${r(s[0][0])} ${r(s[0][1])}h0.1` : `M${s.map(([x, y]) => `${r(x)} ${r(y)}`).join('L')}`))
+    .map((d) => `<path d="${d}"/>`)
+    .join('');
+  return Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${r(width)} ${r(height)}" width="${r(width)}" height="${r(height)}"><rect width="100%" height="100%" fill="#fff"/><g fill="none" stroke="#0f172a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">${paths}</g></svg>`,
+  );
+}
+
 const completeSchema = z.object({
   // Who took it: the customer, or someone they gave the code to.
   receivedByCustomer: z.boolean(),
   recipientName: z.string().trim().min(2, 'Enter the name of the person receiving it').max(120).optional(),
-  // A PNG of the signature pad, as a data URL.
-  signature: z.string().regex(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/, 'The signature must be a PNG image'),
+  // A PNG of the signature pad, as a data URL (the website) — or the pen
+  // strokes (the app). One or the other.
+  signature: z.string().regex(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/, 'The signature must be a PNG image').optional(),
+  signatureStrokes: strokesSchema.optional(),
   // How many points the pad recorded: an untouched pad has none.
   signaturePoints: z.number().int().min(10, 'The signature is empty — ask them to sign').max(100_000),
   statementVersion: z.literal(DELIVERY_STATEMENT_VERSION, { message: 'Reload the page — the delivery statement changed' }),
@@ -758,10 +784,19 @@ packagesRouter.post('/dispatch/orders/:id/complete-delivery', requireAuth, requi
     const { order, packages } = await orderAtDoor(String(req.params.id), req.user!.sub);
     if (!order.deliveryCodeVerifiedAt) throw new HttpError(409, 'Check the customer’s delivery code first');
 
-    const png = Buffer.from(input.signature.slice(input.signature.indexOf(',') + 1), 'base64');
-    if (png.length < 200 || png.length > MAX_SIGNATURE_BYTES || !png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
-      throw new HttpError(400, 'The signature image isn’t valid — ask them to sign again');
+    let png: Buffer;
+    if (input.signatureStrokes) {
+      if (input.signatureStrokes.strokes.reduce((n, s) => n + s.length, 0) < 10) throw new HttpError(400, 'The signature is empty — ask them to sign');
+      png = signatureSvg(input.signatureStrokes);
+    } else if (input.signature) {
+      png = Buffer.from(input.signature.slice(input.signature.indexOf(',') + 1), 'base64');
+      if (png.length < 200 || png.length > MAX_SIGNATURE_BYTES || !png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+        throw new HttpError(400, 'The signature image isn’t valid — ask them to sign again');
+      }
+    } else {
+      throw new HttpError(400, 'The recipient has to sign');
     }
+    if (png.length > MAX_SIGNATURE_BYTES) throw new HttpError(400, 'The signature is too detailed — clear it and sign again');
     const customer = await prisma.user.findUniqueOrThrow({ where: { id: order.customerId }, select: { fullName: true } });
     const recipientName = input.receivedByCustomer ? customer.fullName : input.recipientName;
     if (!recipientName) throw new HttpError(400, 'Enter the name of the person receiving it');
@@ -786,7 +821,7 @@ packagesRouter.post('/dispatch/orders/:id/complete-delivery', requireAuth, requi
           packageCount: packages.length,
           statementVersion: input.statementVersion,
           statement: deliveryStatement(packages.length, order.shipmentNumber),
-          signaturePng: png,
+          signaturePng: new Uint8Array(png),
           signatureSha256: sha,
           signaturePoints: input.signaturePoints,
           latitude: input.latitude ?? null,
@@ -858,7 +893,9 @@ packagesRouter.get('/dispatch/orders/:id/proof-of-delivery/signature', requireAu
     if (!['ADMIN', 'CUSTOMER', 'SHOP', 'WAREHOUSE'].includes(access)) throw new HttpError(404, 'Not found');
     const proof = await prisma.deliveryProof.findUnique({ where: { orderId: order.id }, select: { signaturePng: true } });
     if (!proof) throw new HttpError(404, 'Not found');
-    res.set({ 'Content-Type': 'image/png', 'Cache-Control': 'private, no-store', 'Content-Disposition': 'inline' });
+    // PNG from the website, SVG drawn from the app's strokes.
+    const isSvg = Buffer.from(proof.signaturePng.subarray(0, 4)).toString() === '<svg';
+    res.set({ 'Content-Type': isSvg ? 'image/svg+xml' : 'image/png', 'Cache-Control': 'private, no-store', 'Content-Disposition': 'inline', ...(isSvg && { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" }) });
     res.send(Buffer.from(proof.signaturePng));
   } catch (err) {
     next(err);

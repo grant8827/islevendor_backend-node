@@ -80,6 +80,28 @@ describe('driver app API', () => {
     assert.equal((await d('GET', '/earnings')).status, 200);
   });
 
+  it('takes the app’s signature as pen strokes and keeps it as a plain SVG', async () => {
+    const { orderId, labels } = await readyOrder();
+    await d('POST', `/deliveries/${orderId}/accept`);
+    for (const l of labels) await d('POST', `/deliveries/${orderId}/pickup/scan`, { code: l.code });
+    await d('POST', `/deliveries/${orderId}/pickup/confirm`);
+    for (const l of labels) await d('POST', `/deliveries/${orderId}/delivery/scan`, { code: l.code });
+    const { code } = (await call('GET', '/orders/mine', customer)).body.find((o: any) => o.id === orderId).deliveryCode;
+    await d('POST', `/deliveries/${orderId}/recipient/verify`, { code });
+    const base = { receivedByCustomer: true, signaturePoints: 12, statementVersion: '2026-12-02', confirmed: true };
+    assert.equal((await d('POST', `/deliveries/${orderId}/complete`, { ...base, signatureStrokes: { width: 300, height: 120, strokes: [[[1, 1]]] } })).status, 400, 'too few points');
+    assert.equal((await d('POST', `/deliveries/${orderId}/complete`, { ...base, signatureStrokes: { width: 300, height: 120, strokes: [[['<script>', 1]]] } })).status, 400, 'numbers only');
+    // A real hand never draws the same signature twice; neither does this.
+    const strokes = [Array.from({ length: 12 }, (_, i) => [10 + i * 20, 60 + Math.sin(i) * 30 + Math.random() * 5])];
+    const done = await d('POST', `/deliveries/${orderId}/complete`, { ...base, signatureStrokes: { width: 300, height: 120, strokes } });
+    assert.equal(done.status, 200, JSON.stringify(done.body));
+    const img = await fetch(`${server.baseUrl}/api/dispatch/orders/${orderId}/proof-of-delivery/signature`, { headers: { Authorization: `Bearer ${customer.token}` } });
+    assert.equal(img.headers.get('content-type'), 'image/svg+xml');
+    assert.match(img.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+    const svg = await img.text();
+    assert.match(svg, /^<svg[^>]*><rect[^>]*\/><g[^>]*><path d="M[0-9. L-]+"\/><\/g><\/svg>$/);
+  });
+
   it('lets a driver give a job back before collecting it', async () => {
     const { orderId } = await readyOrder();
     assert.equal((await d('POST', `/deliveries/${orderId}/decline`)).status, 204, 'not theirs yet');
