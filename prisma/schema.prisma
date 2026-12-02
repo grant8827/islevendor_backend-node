@@ -83,6 +83,7 @@ model User {
   trackingEventsPosted OrderTrackingEvent[] @relation("TrackingEventPoster")
   packageScans         PackageScanEvent[]   @relation("PackageScanActor")
   deliveryProofs       DeliveryProof[]      @relation("DeliveryProofDriver")
+  returnRequests       ReturnRequest[]      @relation("ReturnRequestCustomer")
   auditEvents          AuditEvent[]         @relation("AuditActor")
   applicationMessages  ApplicationMessage[] @relation("ApplicationMessageSender")
   payoutAccount        PayoutAccount?
@@ -1048,6 +1049,14 @@ model Order {
   pickupOfferedAt         DateTime?              @map("pickup_offered_at") @db.Timestamptz
   // The business's own courier this went with (CourierProvider), if any.
   courierProviderId       String?                @map("courier_provider_id") @db.Uuid
+  // Failed deliveries (lib/settlement.ts): how many times the driver tried,
+  // and how the money was settled once the package came back — the vendor
+  // approves paying the driver, or disputes it for an admin to decide.
+  deliveryAttempts        Int                    @default(0) @map("delivery_attempts")
+  failedSettlement        FailedSettlement?      @map("failed_settlement")
+  failedSettlementNote    String?                @map("failed_settlement_note")
+  failedSettledAt         DateTime?              @map("failed_settled_at") @db.Timestamptz
+  failedSettledBy         String?                @map("failed_settled_by") @db.Uuid
   status                  OrderStatus            @default(AWAITING_PAYMENT)
   deliveryAddress         String                 @map("delivery_address")
   proofOfDeliveryImageUrl String?                @map("proof_of_delivery_image_url")
@@ -1087,6 +1096,7 @@ model Order {
   packages        OrderPackage[]
   packageScans    PackageScanEvent[]
   deliveryProof   DeliveryProof?
+  returnRequest   ReturnRequest?
   pickupLocation  PickupLocation?      @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
   courierProvider CourierProvider?     @relation(fields: [courierProviderId], references: [id], onDelete: SetNull)
 
@@ -1926,4 +1936,64 @@ model CourierProvider {
   @@index([shopId])
   @@index([warehouseId])
   @@map("courier_providers")
+}
+
+enum FailedSettlement {
+  // The package is back; the vendor hasn't decided yet.
+  PENDING_VENDOR
+  // The vendor says the driver shouldn't be paid: an admin decides.
+  DISPUTED
+  // The driver was paid and the customer refunded the item cost.
+  DRIVER_PAID
+  // An admin ruled against paying the driver: everything was refunded.
+  REFUNDED_IN_FULL
+}
+
+enum ReturnReason {
+  DAMAGED
+  WRONG_ITEM
+  NOT_AS_DESCRIBED
+  CHANGED_MIND
+  OTHER
+}
+
+enum ReturnMethod {
+  // The customer brings it back to the business.
+  DROP_OFF
+}
+
+enum ReturnStatus {
+  REQUESTED
+  APPROVED
+  DECLINED
+  // The business has it back; the customer was refunded the item cost.
+  RECEIVED
+  CANCELLED
+}
+
+// A customer asking to send a delivered order back (lib/settlement.ts),
+// within RETURN_WINDOW_DAYS. The business approves or declines it; once
+// the item is back, the customer gets the item cost back — never the
+// delivery cost.
+model ReturnRequest {
+  id            String       @id @default(uuid()) @db.Uuid
+  orderId       String       @unique @map("order_id") @db.Uuid
+  customerId    String       @map("customer_id") @db.Uuid
+  reason        ReturnReason
+  note          String?
+  method        ReturnMethod @default(DROP_OFF)
+  status        ReturnStatus @default(REQUESTED)
+  declineReason String?      @map("decline_reason")
+  decidedAt     DateTime?    @map("decided_at") @db.Timestamptz
+  decidedBy     String?      @map("decided_by") @db.Uuid
+  receivedAt    DateTime?    @map("received_at") @db.Timestamptz
+  refundJmd     Decimal?     @map("refund_jmd") @db.Decimal(12, 2)
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  order    Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  customer User  @relation("ReturnRequestCustomer", fields: [customerId], references: [id])
+
+  @@index([status])
+  @@map("return_requests")
 }

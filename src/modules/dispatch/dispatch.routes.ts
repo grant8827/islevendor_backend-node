@@ -628,7 +628,7 @@ dispatchRouter.post('/orders/:id/failed', requireAuth, requireRole(UserRole.DRIV
     const updated = await prisma.$transaction(async (tx) => {
       const moved = await tx.order.updateMany({
         where: { id: order.id, status: from },
-        data: { status: 'DELIVERY_FAILED', deliveryFailureReason: reason, deliveryFailureNote: note || null, deliveryFailedAt: new Date() },
+        data: { status: 'DELIVERY_FAILED', deliveryFailureReason: reason, deliveryFailureNote: note || null, deliveryFailedAt: new Date(), deliveryAttempts: { increment: 1 } },
       });
       if (moved.count === 0) throw new HttpError(409, `This delivery can't be marked failed (status: ${order.status.replaceAll('_', ' ')})`);
       await movePackages(tx, order.id, ['PICKED_UP', 'DELIVERY_SCAN_VERIFIED', 'READY_FOR_PICKUP', 'LABEL_GENERATED'], 'DELIVERY_FAILED');
@@ -656,7 +656,11 @@ dispatchRouter.post('/orders/:id/returned', requireAuth, requireRole(UserRole.WA
     const { restock, note } = returnedSchema.parse(req.body ?? {});
     const existing = await loadOrderForSeller(String(req.params.id), req.user!);
     const updated = await prisma.$transaction(async (tx) => {
-      const moved = await tx.order.updateMany({ where: { id: existing.id, status: 'DELIVERY_FAILED' }, data: { status: 'RETURNED', returnedAt: new Date() } });
+      const moved = await tx.order.updateMany({
+        where: { id: existing.id, status: 'DELIVERY_FAILED' },
+        // IsleDash: the vendor now settles the driver's pay (lib/settlement routes).
+        data: { status: 'RETURNED', returnedAt: new Date(), ...(existing.deliveryMethod === 'ISLEDASH' && existing.driverId && { failedSettlement: 'PENDING_VENDOR' }) },
+      });
       if (moved.count) await movePackages(tx, existing.id, ['DELIVERY_FAILED'], 'RETURNED');
       if (moved.count === 0) throw new HttpError(409, `Only a failed delivery can be marked returned (status: ${existing.status.replaceAll('_', ' ')})`);
       if (restock) {

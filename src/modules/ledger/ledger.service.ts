@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Decimal } from 'decimal.js';
 import { z } from 'zod';
-import { Prisma, type PaymentEventOutcome } from '@prisma/client';
+import { Prisma, type DeliveryMethod, type OrderStatus, type PaymentEventOutcome } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { env } from '../../env.js';
 import { getSocketServer } from '../../lib/socket.js';
@@ -226,9 +226,26 @@ export function notifySellerOfPaidOrder(order: { id: string; shopId: string | nu
  * ownership/role checks before calling this — it only checks the order's
  * own state.
  */
-export async function refundOrder(orderId: string, initiatedByUserId: string, reason: string) {
+export async function refundOrder(orderId: string, initiatedByUserId: string, reason: string, { inFull = false }: { inFull?: boolean } = {}) {
   if (!env.ENABLE_INTERNAL_REFUNDS) {
     throw new HttpError(503, 'Refund processing is temporarily disabled');
+  }
+  // The user's rule: once a delivery was made or attempted, the delivery
+  // cost isn't refunded — only the items (refundItemsKeepShipping). Before
+  // that, nobody has done anything to be paid for: everything is unwound.
+  const found = await prisma.order.findUnique({ where: { id: orderId }, select: { status: true, deliveryMethod: true } });
+  if (found?.status === 'PICKED_UP') throw new HttpError(409, 'This order is out for delivery — refund it once it’s delivered or back with you');
+  // inFull: an admin ruled a failed delivery's driver shouldn't be paid —
+  // nobody is, as before pickup.
+  if (found && deliveryWasMade(found) && !inFull) {
+    return prisma.$transaction((tx) => refundItemsKeepShipping(tx, orderId, initiatedByUserId, reason)).catch((err: Error) => {
+      // A business that gave free shipping still owes the delivery; balances
+      // can't go below zero (a database check), so it has to be able to cover it.
+      if (/balance_non_negative/.test(err.message)) {
+        throw new HttpError(409, 'The seller’s balance doesn’t cover the free delivery it gave on this order — contact IsleVendor to refund it');
+      }
+      throw err;
+    });
   }
   return prisma.$transaction(async (tx) => {
     const order = await tx.order.findUnique({ where: { id: orderId } });
@@ -707,4 +724,83 @@ async function driverLedgerAccount(tx: Prisma.TransactionClient, driverUserId: s
     (await tx.ledgerAccount.findFirst({ where: { userId: driverUserId, accountType: 'DRIVER' } })) ??
     (await tx.ledgerAccount.create({ data: { userId: driverUserId, accountType: 'DRIVER' } }))
   );
+}
+
+/**
+ * Whether a delivery was made or attempted, so its cost is earned and not
+ * refunded: an IsleDash or seller delivery that reached the customer, or
+ * failed at the door and came back. (A pickup order has no delivery cost.)
+ */
+export function deliveryWasMade(order: { status: OrderStatus; deliveryMethod: DeliveryMethod }) {
+  if (order.deliveryMethod === 'PICKUP') return false;
+  return order.status === 'DELIVERED' || order.status === 'DELIVERY_FAILED' || order.status === 'RETURNED';
+}
+
+/**
+ * Refunds the customer the items and keeps the delivery: the driver is paid
+ * their fee, IsleVendor keeps its share of the IsleDash fee, and a business
+ * that delivered itself keeps its delivery fee. A business that gave free
+ * shipping still bears it, so its leg can go below zero — what it owes
+ * comes off its next withdrawal (withdrawals add legs up).
+ *
+ * Each order's legs are reshaped in place: the marketplace commission and
+ * every seller's share of the item price come out, the rest stays. Then
+ * escrow is released as on a delivery, which moves the driver's fee to them.
+ * The refund is what came out. Run once: an order already REFUNDED is refused.
+ */
+export async function refundItemsKeepShipping(tx: Prisma.TransactionClient, orderId: string, byUserId: string, reason: string) {
+  await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId}::uuid FOR UPDATE`;
+  const order = await tx.order.findUniqueOrThrow({ where: { id: orderId } });
+  if (order.status === 'REFUNDED') throw new HttpError(409, 'This order has already been refunded');
+  if (order.status === 'AWAITING_PAYMENT') throw new HttpError(409, 'This order was never paid for — there is nothing to refund');
+
+  const legs = await tx.ledgerTransaction.findMany({
+    where: { orderId, reversedAt: null },
+    include: { recipientAccount: { select: { accountType: true } } },
+    orderBy: { recipientAccountId: 'asc' },
+  });
+  const d = (v: { toString(): string }) => new Decimal(v.toString());
+  const driverPaid = legs.some((l) => l.recipientAccount.accountType === 'DRIVER');
+  const driverFee = order.driverId ? d(order.driverFeeJmd) : new Decimal(0);
+  const sellerKeeps = d(order.sellerDeliveryFeeJmd).minus(d(order.vendorShippingJmd));
+
+  // What each leg keeps.
+  const target = (accountType: string) => {
+    switch (accountType) {
+      case 'PLATFORM':
+        return d(order.isleDashCommissionJmd).plus(driverPaid ? 0 : driverFee);
+      case 'DRIVER':
+        return null; // already the driver's, untouched
+      case 'RESELLER':
+        return new Decimal(0);
+      default:
+        // The shop's leg, or the warehouse's: the one that carries the
+        // business's own delivery fee and any free shipping it funded.
+        return sellerKeeps;
+    }
+  };
+
+  let refunded = new Decimal(0);
+  for (const leg of legs) {
+    const keep = target(leg.recipientAccount.accountType);
+    if (keep === null) continue;
+    const delta = keep.minus(d(leg.amountJmd));
+    if (delta.isZero()) continue;
+    if (leg.payoutId && delta.isNegative()) {
+      throw new HttpError(409, 'Part of this order’s money has already been paid out — contact IsleVendor to refund it');
+    }
+    const column = leg.escrowState === 'HELD_IN_ESCROW' ? Prisma.sql`pending_balance_jmd` : Prisma.sql`available_balance_jmd`;
+    await tx.$executeRaw`UPDATE ledger_accounts SET ${column} = ${column} + ${delta.toFixed(2)}::numeric WHERE id = ${leg.recipientAccountId}::uuid`;
+    if (keep.isZero()) await tx.ledgerTransaction.update({ where: { id: leg.id }, data: { reversedAt: new Date() } });
+    else await tx.ledgerTransaction.update({ where: { id: leg.id }, data: { amountJmd: keep.toFixed(2) } });
+    refunded = refunded.minus(delta);
+  }
+
+  // What's left is earned: release it as a delivery would, which also moves
+  // the driver's fee off the platform's leg and into their own.
+  await releaseEscrowForOrder(tx, orderId);
+
+  await tx.refund.create({ data: { orderId, amountJmd: refunded.toFixed(2), reason, initiatedBy: byUserId } });
+  await logTrackingEvent(tx, orderId, 'REFUNDED', { note: `${reason} — item cost refunded (J$${refunded.toFixed(2)}); the delivery cost isn’t refunded`, postedBy: byUserId });
+  return tx.order.update({ where: { id: orderId }, data: { status: 'REFUNDED' } });
 }
