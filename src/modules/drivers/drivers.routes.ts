@@ -97,6 +97,12 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
       resellerStore: { select: { storeName: true } },
       shop: { select: { shopName: true, addressLine: true, pickupAddress: true, parish: true } },
       warehouse: { select: { name: true, addressLine: true, parish: true } },
+      // Each box to scan at pickup and at the door (lib/packages.ts).
+      packages: {
+        where: { status: { not: 'CANCELLED' } },
+        orderBy: { sequence: 'asc' },
+        select: { id: true, sequence: true, trackingNumber: true, status: true, weightLb: true, isFragile: true, isPerishable: true, needsRefrigeration: true, handlingNote: true, exceptionReason: true },
+      },
     } as const;
 
     const [inProgress, delivered] = await Promise.all([
@@ -134,6 +140,8 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
       needsRefrigeration: o.needsRefrigeration,
       deliveryFailureReason: o.deliveryFailureReason,
       deliveryFailureNote: o.deliveryFailureNote,
+      shipmentNumber: o.shipmentNumber,
+      packages: o.packages.map((p) => ({ ...p, weightLb: Number(p.weightLb) })),
       createdAt: o.createdAt,
       deliveredAt: o.deliveredAt,
       proofOfDeliveryImageUrl: o.proofOfDeliveryImageUrl,

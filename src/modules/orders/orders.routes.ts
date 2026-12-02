@@ -761,6 +761,8 @@ ordersRouter.get('/mine', requireAuth, async (req, res, next) => {
         ratings: true,
         resellerStore: { select: { storeName: true } },
         shop: { select: { shopName: true } },
+        // Tracking numbers and where each box is — never label codes.
+        packages: { where: { status: { not: 'CANCELLED' } }, orderBy: { sequence: 'asc' }, select: { trackingNumber: true, sequence: true, status: true, pickedUpAt: true, deliveredAt: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -777,6 +779,8 @@ ordersRouter.get('/mine', requireAuth, async (req, res, next) => {
           deliveryMethod: o.deliveryMethod,
           isExpress: o.isExpress,
           deliveryAddress: o.deliveryAddress,
+          shipmentNumber: o.shipmentNumber,
+          packages: o.packages,
           // Where an unpaid order's "Pay now" goes (the payment status page).
           checkoutPaymentId: o.checkoutPaymentId,
           sellerName: o.resellerStore?.storeName ?? o.shop?.shopName ?? null,

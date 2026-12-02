@@ -17,6 +17,7 @@ import {
   startServer,
   type TestServer,
   type TestUser,
+  prepareLabels,
 } from './helpers.js';
 import { DEFAULT_VEHICLE_LIMITS, effectiveLimits, fitProblem, type DriverVehicle } from '../src/lib/vehicleCapacity.js';
 import { FREE_SHIPPING_POLICY_VERSION } from '../src/lib/freeShipping.js';
@@ -145,6 +146,7 @@ describe('Drivers, vehicles, failed deliveries and Express (API)', () => {
     const van = await driverWith('CARGO_VAN', { warehouseId: wid }, true);
     const order = await createOrder({ customerId: customer.id, warehouseId: wid, status: 'PACKING' });
     await prisma.order.update({ where: { id: order.id }, data: { deliveryWeightLb: 100 } });
+    await prepareLabels(server, owner.token, order.id);
     const res = await call('POST', `/dispatch/orders/${order.id}/ready`, owner);
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.dispatched, true);

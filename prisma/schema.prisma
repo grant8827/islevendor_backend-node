@@ -81,6 +81,7 @@ model User {
   productRatings       ProductRating[]
   refundsIssued        Refund[]             @relation("RefundInitiator")
   trackingEventsPosted OrderTrackingEvent[] @relation("TrackingEventPoster")
+  packageScans         PackageScanEvent[]   @relation("PackageScanActor")
   auditEvents          AuditEvent[]         @relation("AuditActor")
   applicationMessages  ApplicationMessage[] @relation("ApplicationMessageSender")
   payoutAccount        PayoutAccount?
@@ -994,6 +995,22 @@ model Order {
   trackingUrl             String?                @map("tracking_url")
   // What the business paid that courier (its own cost, for its shipping report).
   courierCostJmd          Decimal?               @map("courier_cost_jmd") @db.Decimal(12, 2)
+  // Shipments and packages (lib/packages.ts). The order is the shipment: its
+  // number is given when the seller first sets up its packages, which only
+  // happens once it's paid. Labels must be printed and confirmed attached
+  // before an IsleDash order can be marked ready.
+  shipmentNumber          String?                @unique @map("shipment_number")
+  labelsAttachedAt        DateTime?              @map("labels_attached_at") @db.Timestamptz
+  labelsAttachedBy        String?                @map("labels_attached_by") @db.Uuid
+  // The packages as packed, against what IsleDash quoted. Packed weight
+  // counts for which vehicles can take it. Packed materially bigger or
+  // heavier than quoted holds the order until an admin approves it — the
+  // customer is never charged more on the quiet.
+  packedWeightLb          Decimal?               @map("packed_weight_lb") @db.Decimal(9, 2)
+  packagesExceedQuote     Boolean                @default(false) @map("packages_exceed_quote")
+  packageOverrideAt       DateTime?              @map("package_override_at") @db.Timestamptz
+  packageOverrideBy       String?                @map("package_override_by") @db.Uuid
+  packageOverrideReason   String?                @map("package_override_reason")
   status                  OrderStatus            @default(AWAITING_PAYMENT)
   deliveryAddress         String                 @map("delivery_address")
   proofOfDeliveryImageUrl String?                @map("proof_of_delivery_image_url")
@@ -1030,6 +1047,8 @@ model Order {
   refund         Refund?
   trackingEvents OrderTrackingEvent[]
   paymentEvents  PaymentEvent[]
+  packages       OrderPackage[]
+  packageScans   PackageScanEvent[]
 
   checkoutPayment CheckoutPayment? @relation(fields: [checkoutPaymentId], references: [id], onDelete: SetNull)
 
@@ -1609,4 +1628,115 @@ model IsleDashVehicleLimit {
   updatedAt    DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
 
   @@map("isledash_vehicle_limits")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// SHIPMENT PACKAGES (lib/packages.ts)
+// Every box in an order, with its own tracking number (the order's shipment
+// number plus its place: ISD-00001258-02), label and status. A label's QR
+// carries only an unguessable code, worked out from a server secret and the
+// label's version, so the same label can be printed again; the server keeps
+// its hash to look it up. Replacing a label bumps the version: a new code,
+// and the old one stops scanning.
+// ─────────────────────────────────────────────────────────────────────────
+
+enum PackageStatus {
+  PREPARING
+  LABEL_GENERATED
+  READY_FOR_PICKUP
+  PICKUP_SCAN_VERIFIED
+  PICKED_UP
+  DELIVERY_SCAN_VERIFIED
+  DELIVERED
+  DELIVERY_FAILED
+  RETURNED
+  CANCELLED
+  // Reported missing, damaged or mislabelled; blocks pickup until resolved.
+  EXCEPTION
+}
+
+enum PackageExceptionReason {
+  MISSING
+  DAMAGED
+  WRONG_LABEL
+  REFUSED
+  WRONG_WEIGHT
+  WRONG_SIZE
+  OTHER
+}
+
+model OrderPackage {
+  id                 String                  @id @default(uuid()) @db.Uuid
+  orderId            String                  @map("order_id") @db.Uuid
+  // 1, 2, 3… within the order; never reused, so a tracking number never
+  // comes to mean a different box.
+  sequence           Int
+  trackingNumber     String                  @unique @map("tracking_number")
+  status             PackageStatus           @default(PREPARING)
+  packageType        PackageType?            @map("package_type")
+  weightLb           Decimal                 @map("weight_lb") @db.Decimal(9, 2)
+  lengthIn           Decimal?                @map("length_in") @db.Decimal(7, 2)
+  widthIn            Decimal?                @map("width_in") @db.Decimal(7, 2)
+  heightIn           Decimal?                @map("height_in") @db.Decimal(7, 2)
+  isFragile          Boolean                 @default(false) @map("is_fragile")
+  isPerishable       Boolean                 @default(false) @map("is_perishable")
+  needsRefrigeration Boolean                 @default(false) @map("needs_refrigeration")
+  handlingNote       String?                 @map("handling_note")
+  // What's in it, for the seller packing it — never printed on the label.
+  contents           String?
+  labelVersion       Int                     @default(0) @map("label_version")
+  labelCodeHash      String?                 @unique @map("label_code_hash")
+  labelGeneratedAt   DateTime?               @map("label_generated_at") @db.Timestamptz
+  exceptionReason    PackageExceptionReason? @map("exception_reason")
+  exceptionNote      String?                 @map("exception_note")
+  exceptionAt        DateTime?               @map("exception_at") @db.Timestamptz
+  cancelledReason    String?                 @map("cancelled_reason")
+  pickedUpAt         DateTime?               @map("picked_up_at") @db.Timestamptz
+  deliveredAt        DateTime?               @map("delivered_at") @db.Timestamptz
+  createdAt          DateTime                @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime                @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  order Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  scans PackageScanEvent[]
+
+  @@unique([orderId, sequence])
+  @@map("order_packages")
+}
+
+enum PackageScanType {
+  PICKUP
+  DELIVERY
+}
+
+enum PackageScanResult {
+  ACCEPTED
+  // The same package scanned again for the same step: nothing changes.
+  DUPLICATE
+  REJECTED
+}
+
+// Every scan, accepted or not. clientEventId lets a phone retry a scan
+// without it counting twice.
+model PackageScanEvent {
+  id              String            @id @default(uuid()) @db.Uuid
+  packageId       String?           @map("package_id") @db.Uuid
+  orderId         String?           @map("order_id") @db.Uuid
+  actorId         String            @map("actor_id") @db.Uuid
+  scanType        PackageScanType?  @map("scan_type")
+  result          PackageScanResult
+  reason          String?
+  clientEventId   String?           @map("client_event_id")
+  latitude        Decimal?          @db.Decimal(9, 6)
+  longitude       Decimal?          @db.Decimal(9, 6)
+  clientScannedAt DateTime?         @map("client_scanned_at") @db.Timestamptz
+  createdAt       DateTime          @default(now()) @map("created_at") @db.Timestamptz
+
+  package OrderPackage? @relation(fields: [packageId], references: [id], onDelete: SetNull)
+  order   Order?        @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  actor   User          @relation("PackageScanActor", fields: [actorId], references: [id])
+
+  @@unique([actorId, clientEventId])
+  @@index([packageId, createdAt])
+  @@index([orderId, createdAt])
+  @@map("package_scan_events")
 }

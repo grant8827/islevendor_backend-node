@@ -23,6 +23,7 @@ import { userRoom } from '../../lib/sessions.js';
 import { recordAuditEvent } from '../../lib/audit.js';
 import { summarizeItems } from '../../lib/orderItems.js';
 import type { Order } from '@prisma/client';
+import { assertAll, movePackages } from '../../lib/packages.js';
 
 export const dispatchRouter = Router();
 // Cap on how many online drivers get the broadcast — a genuine fan-out to
@@ -37,7 +38,7 @@ const READY_NOTES = {
 } as const;
 
 /** Loads an order and confirms `user` is the shop/warehouse that packs it. */
-async function loadOrderForSeller(orderId: string, user: AuthTokenPayload) {
+export async function loadOrderForSeller(orderId: string, user: AuthTokenPayload) {
   const existing = await prisma.order.findUnique({
     where: { id: orderId },
     include: { shop: true },
@@ -70,13 +71,28 @@ async function loadOrderForSeller(orderId: string, user: AuthTokenPayload) {
 dispatchRouter.post('/orders/:id/ready', requireAuth, requireRole(UserRole.WAREHOUSE, UserRole.STORE, UserRole.ADMIN), async (req, res, next) => {
   try {
     const existing = await loadOrderForSeller(String(req.params.id), req.user!);
+    const packages = await prisma.orderPackage.findMany({ where: { orderId: existing.id } });
+
+    // IsleDash: every package needs its label printed and attached first
+    // (lib/packages.ts), and packages bigger than the quote an admin's OK.
+    if (existing.deliveryMethod === 'ISLEDASH' && existing.status === 'PACKING') {
+      if (packages.length === 0) throw new HttpError(409, 'Set up this order’s packages and print their labels first');
+      assertAll(packages, ['LABEL_GENERATED', 'READY_FOR_PICKUP'], 'Print the labels for every package first — still to print or fix');
+      if (!existing.labelsAttachedAt) throw new HttpError(409, 'Confirm the labels are attached to the packages first');
+      if (existing.packagesExceedQuote && !existing.packageOverrideAt) {
+        throw new HttpError(409, 'The packages are bigger or heavier than the delivery was priced for — IsleVendor has to approve that before pickup');
+      }
+    }
 
     // PACKING -> READY_FOR_PICKUP, once: a repeated press (or an order that
     // isn't paid for yet, or was refunded) changes nothing.
     const moved = await prisma.$transaction(async (tx) => {
       const result = await tx.order.updateMany({ where: { id: existing.id, status: 'PACKING' }, data: { status: 'READY_FOR_PICKUP' } });
       if (result.count === 0) return false;
-      await logTrackingEvent(tx, existing.id, 'READY_FOR_PICKUP', { note: READY_NOTES[existing.deliveryMethod] });
+      await movePackages(tx, existing.id, ['LABEL_GENERATED'], 'READY_FOR_PICKUP');
+      const count = packages.filter((p) => p.status !== 'CANCELLED').length;
+      const boxes = count > 1 ? ` — ${count} packages` : '';
+      await logTrackingEvent(tx, existing.id, 'READY_FOR_PICKUP', { note: `${READY_NOTES[existing.deliveryMethod]}${boxes}` });
       return true;
     });
     if (!moved) {
@@ -132,6 +148,9 @@ dispatchRouter.post('/orders/:id/delivered', requireAuth, requireRole(UserRole.D
     if (order.status !== 'PICKED_UP') {
       throw new HttpError(409, `This order can't be marked delivered (status: ${order.status.replaceAll('_', ' ')}) — scan the label when you collect it first`);
     }
+    // Every package scanned at the door (lib/packages.ts). Older orders have none.
+    const packages = await prisma.orderPackage.findMany({ where: { orderId: order.id } });
+    assertAll(packages, ['DELIVERY_SCAN_VERIFIED'], 'Scan every package at the door first — not yet scanned');
 
     // backend-fastapi looks for the person or ID the photo should show. It
     // never blocks the delivery — a FLAGGED photo is for the seller and an
@@ -158,6 +177,7 @@ dispatchRouter.post('/orders/:id/delivered', requireAuth, requireRole(UserRole.D
       if (delivered.count === 0) {
         throw new HttpError(409, `This order can't be marked delivered (status: ${order.status.replaceAll('_', ' ')})`);
       }
+      await movePackages(tx, order.id, ['DELIVERY_SCAN_VERIFIED'], 'DELIVERED', { deliveredAt: new Date() });
       const flagged = photo.check === 'FLAGGED' ? ` — photo flagged for a look: ${photo.note}` : '';
       await logTrackingEvent(tx, order.id, 'DELIVERED', { note: `Delivered — photo of ${PROOF_LABELS[proofType]}${flagged}`, postedBy: req.user!.sub });
 
@@ -224,6 +244,9 @@ dispatchRouter.post('/orders/:id/pickup-token', requireAuth, requireRole(UserRol
     if (order.deliveryMethod !== 'ISLEDASH') {
       throw new HttpError(409, 'This order isn’t going out with IsleDash, so it has no driver pickup code');
     }
+    if (await prisma.orderPackage.count({ where: { orderId: order.id } })) {
+      throw new HttpError(409, 'This order’s packages each have their own label — print those from Packages');
+    }
     res.status(201).json(await issuePickupToken(order.id));
   } catch (err) {
     next(err);
@@ -261,6 +284,10 @@ dispatchRouter.post('/orders/:id/scan-pickup', requireAuth, requireRole(UserRole
     }
 
     const order = /^[0-9a-f-]{36}$/i.test(orderId) ? await prisma.order.findUnique({ where: { id: orderId } }) : null;
+    // An order set up with packages is collected package by package (POST /dispatch/scan).
+    if (order && (await prisma.orderPackage.count({ where: { orderId } }))) {
+      throw new HttpError(409, 'Scan each package’s own label to pick this order up');
+    }
     const alreadyPickedUp = order?.status === 'PICKED_UP' && order.driverId === driverId;
 
     if (!alreadyPickedUp) {
@@ -340,6 +367,7 @@ dispatchRouter.post('/orders/:id/complete', requireAuth, requireRole(UserRole.WA
       if (done.count === 0) {
         throw new HttpError(409, `This order can't be completed (status: ${existing.status.replaceAll('_', ' ')}) — mark it ready first`);
       }
+      await movePackages(tx, existing.id, ['PREPARING', 'LABEL_GENERATED', 'READY_FOR_PICKUP'], 'DELIVERED', { deliveredAt: new Date() });
       const what = existing.deliveryMethod === 'PICKUP' ? 'Collected by the customer' : 'Delivered by the seller';
       await logTrackingEvent(tx, existing.id, 'DELIVERED', { note: note ? `${what} — ${note}` : what, postedBy: req.user!.sub });
       await releaseEscrowForOrder(tx, existing.id);
@@ -353,7 +381,7 @@ dispatchRouter.post('/orders/:id/complete', requireAuth, requireRole(UserRole.WA
 
 // ── Slice 4: job board, assignment, progress, failed deliveries, returns ────
 
-const sellerOf = (order: Pick<Order, 'shopId' | 'warehouseId'>) => (order.shopId ? { shopId: order.shopId } : { warehouseId: order.warehouseId! });
+export const sellerOf = (order: Pick<Order, 'shopId' | 'warehouseId'>) => (order.shopId ? { shopId: order.shopId } : { warehouseId: order.warehouseId! });
 
 /** Live update to the seller's room and the customer — best-effort. */
 function notifyOrderUpdate(order: Pick<Order, 'id' | 'shopId' | 'warehouseId' | 'customerId'>, event: string, payload: Record<string, unknown>) {
@@ -555,6 +583,7 @@ dispatchRouter.post('/orders/:id/failed', requireAuth, requireRole(UserRole.DRIV
         data: { status: 'DELIVERY_FAILED', deliveryFailureReason: reason, deliveryFailureNote: note || null, deliveryFailedAt: new Date() },
       });
       if (moved.count === 0) throw new HttpError(409, `This delivery can't be marked failed (status: ${order.status.replaceAll('_', ' ')})`);
+      await movePackages(tx, order.id, ['PICKED_UP', 'DELIVERY_SCAN_VERIFIED', 'READY_FOR_PICKUP', 'LABEL_GENERATED'], 'DELIVERY_FAILED');
       await logTrackingEvent(tx, order.id, 'DELIVERY_FAILED', { note: `Delivery failed: ${FAILURE_LABELS[reason]}${note ? ` — ${note}` : ''}`, postedBy: req.user!.sub });
       return tx.order.findUniqueOrThrow({ where: { id: order.id } });
     });
@@ -580,6 +609,7 @@ dispatchRouter.post('/orders/:id/returned', requireAuth, requireRole(UserRole.WA
     const existing = await loadOrderForSeller(String(req.params.id), req.user!);
     const updated = await prisma.$transaction(async (tx) => {
       const moved = await tx.order.updateMany({ where: { id: existing.id, status: 'DELIVERY_FAILED' }, data: { status: 'RETURNED', returnedAt: new Date() } });
+      if (moved.count) await movePackages(tx, existing.id, ['DELIVERY_FAILED'], 'RETURNED');
       if (moved.count === 0) throw new HttpError(409, `Only a failed delivery can be marked returned (status: ${existing.status.replaceAll('_', ' ')})`);
       if (restock) {
         const items = await tx.orderItem.findMany({ where: { orderId: existing.id }, include: { storeListing: { select: { masterProductId: true } } } });

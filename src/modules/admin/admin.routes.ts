@@ -266,13 +266,24 @@ adminRouter.post('/users/:id/revoke-sessions', async (req, res, next) => {
 // prefix shown everywhere in the UI as "#1a2b3c4d"), ?status= narrows.
 adminRouter.get('/orders', async (req, res, next) => {
   try {
-    const q = z.string().trim().toLowerCase().regex(/^[0-9a-f-]{1,36}$/, 'Search by order number').optional().parse(req.query.q || undefined);
+    const q = z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^([0-9a-f-]{1,36}|isd-[0-9-]{1,14})$/, 'Search by order, shipment or package number')
+      .optional()
+      .parse(req.query.q || undefined);
     const status = z.nativeEnum(OrderStatus).optional().parse(req.query.status);
     const page = pageSchema.parse(req.query.page);
 
     // Prisma can't prefix-match a uuid column, so a search resolves ids first.
     let ids: string[] | undefined;
-    if (q) {
+    if (q?.startsWith('isd-')) {
+      // A shipment (ISD-00001258) or one of its packages (ISD-00001258-02).
+      const shipment = q.toUpperCase().split('-').slice(0, 2).join('-');
+      const matches = await prisma.order.findMany({ where: { shipmentNumber: { startsWith: shipment } }, select: { id: true }, take: PAGE_SIZE });
+      ids = matches.map((m) => m.id);
+    } else if (q) {
       const matches = await prisma.$queryRaw<{ id: string }[]>`
         SELECT id FROM orders WHERE id::text LIKE ${`${q}%`} ORDER BY created_at DESC LIMIT ${PAGE_SIZE}
       `;
@@ -294,6 +305,11 @@ adminRouter.get('/orders', async (req, res, next) => {
           totalPaidJmd: true,
           createdAt: true,
           deliveredAt: true,
+          deliveryMethod: true,
+          isExpress: true,
+          shipmentNumber: true,
+          packagesExceedQuote: true,
+          packageOverrideAt: true,
           customer: { select: { fullName: true, email: true } },
           driver: { select: { fullName: true } },
           warehouse: { select: { name: true } },
