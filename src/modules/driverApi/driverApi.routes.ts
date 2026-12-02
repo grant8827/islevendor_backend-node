@@ -16,6 +16,7 @@ import { settlementRouter } from '../settlement/settlement.routes.js';
 import { driversRouter } from '../drivers/drivers.routes.js';
 import { ledgerRouter } from '../ledger/ledger.routes.js';
 import { driverApiSpec } from './openapi.js';
+import { driverSelfRouter } from './driverSelf.js';
 
 // The IsleDash driver app's API (/api/driver), as the epic lists it
 // (story 51). Most endpoints are the website's own, under the names the app
@@ -153,6 +154,13 @@ driverApiRouter.get('/earnings', forward(ledgerRouter, () => '/accounts/me'));
 driverApiRouter.get('/transactions', forward(ledgerRouter, () => '/transactions/me'));
 driverApiRouter.get('/withdrawals', forward(ledgerRouter, () => '/payouts/me'));
 driverApiRouter.post('/withdrawals', forward(ledgerRouter, () => '/withdraw'));
+
+// ─── The driver: home figures, history, receipts, notifications, vehicle ─
+
+driverApiRouter.use(driverSelfRouter);
+driverApiRouter.get('/vehicle', forward(driversRouter, () => '/me/vehicle'));
+driverApiRouter.put('/vehicle', forward(driversRouter, () => '/me/vehicle'));
+driverApiRouter.get('/document-alerts', forward(driversRouter, () => '/me/document-alerts'));
 
 // ─── Offline sync ────────────────────────────────────────────────────────
 

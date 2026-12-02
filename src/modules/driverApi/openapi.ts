@@ -251,6 +251,12 @@ export const driverApiSpec = {
     '/earnings': { get: op('Balances', 'Pending (held until delivery) and available-to-withdraw, in JMD.') },
     '/transactions': { get: op('Earnings history', 'One entry per delivery paid, reversed ones marked.') },
     '/withdrawals': { get: op('Withdrawals', 'Past and pending payout requests.'), post: op('Withdraw', 'Everything available, as a payout request IsleVendor pays.', { errors: { 409: 'Nothing available.', 503: 'Withdrawals are switched off.' } }) },
+    '/summary': { get: op('Home figures', 'Earned today, this week and this month (Jamaica time), deliveries done, balances, active deliveries, suspension.') },
+    '/history': { get: op('Delivery history', 'Finished work, newest first, 30 a page. ?status=all|delivered|failed&from=YYYY-MM-DD&to=YYYY-MM-DD&page=1') },
+    '/history/{id}/receipt': { get: op('Delivery receipt', 'The proof of one finished delivery: receipt number, who received it, packages, pay. Not the signature image.', { errors: { 404: 'Not this driver’s delivery.' } }) },
+    '/notifications': { get: op('Notifications', 'What changed in the last 30 days: pay, withdrawals, failed-delivery decisions, documents, suspension. Read state is kept on the phone.') },
+    '/vehicle': { get: op('Vehicle', 'The vehicle, its limits and the vehicle types.'), put: op('Update vehicle', 'Type, make, model, year, plate, cold box and the driver’s own limits.', { errors: { 400: 'Invalid vehicle.' } }) },
+    '/document-alerts': { get: op('Document alerts', 'Documents expired or expiring within 7 days.') },
     '/openapi.json': { get: { summary: 'This document', responses: { 200: { description: 'OpenAPI 3.0' } } } },
   },
 } as const;
