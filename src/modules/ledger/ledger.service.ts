@@ -95,9 +95,13 @@ export async function creditOrderPayment(
     return { skipped: true as const, reason: 'payment not successful' };
   }
 
+  // A paid return trip (lib/returnTrips.ts) has nothing to pack: it's ready
+  // for a driver at once, with a code for the customer to give them.
   const won = await tx.order.updateMany({
     where: { id: order.id, status: 'AWAITING_PAYMENT' },
-    data: { status: 'PACKING', wipayTransactionId: event.transactionId },
+    data: order.returnOfOrderId
+      ? { status: 'READY_FOR_PICKUP', wipayTransactionId: event.transactionId, deliveryCodeVersion: 1, deliveryCodeIssuedAt: new Date(), pickupOfferedAt: null }
+      : { status: 'PACKING', wipayTransactionId: event.transactionId },
   });
   if (won.count === 0) {
     // A second successful transaction against an order that's already paid
@@ -109,7 +113,8 @@ export async function creditOrderPayment(
     );
     return { skipped: true as const, reason: 'order is not awaiting payment' };
   }
-  await logTrackingEvent(tx, order.id, 'PACKING', { note: 'Payment confirmed — now packing' });
+  if (order.returnOfOrderId) await logTrackingEvent(tx, order.id, 'READY_FOR_PICKUP', { note: 'Return pickup paid — waiting for a driver' });
+  else await logTrackingEvent(tx, order.id, 'PACKING', { note: 'Payment confirmed — now packing' });
 
   const platformAccount = await tx.ledgerAccount.findFirstOrThrow({ where: { accountType: 'PLATFORM' } });
 

@@ -12,8 +12,15 @@ import { recordAuditEvent } from '../../lib/audit.js';
 import { pickupPointOf } from '../../lib/logistics.js';
 import { assertWarehouseAccess } from '../../lib/warehouseAccess.js';
 import { movePackages } from '../../lib/packages.js';
-import { refundOrder } from '../ledger/ledger.service.js';
+import { refundOrder, releaseEscrowForOrder } from '../ledger/ledger.service.js';
 import { loadOrderForSeller } from '../dispatch/dispatch.routes.js';
+import { claimJobForDriver } from '../dispatch/dispatch.gateway.js';
+import { bookReturnTrip, quoteReturnTrip, returnTripOf } from '../../lib/returnTrips.js';
+import { codeMatches, deliveryCodeOf, MAX_CODE_ATTEMPTS } from '../../lib/deliveryCode.js';
+import { startCheckoutPayment } from '../payments/payments.service.js';
+import { requestOrigin } from '../payments/payments.routes.js';
+import { isAcceptedByOrderSeller, isEligibleDriver } from '../../lib/driverEligibility.js';
+import { driverFitProblem, needsOfOrder } from '../../lib/vehicleCapacity.js';
 
 // The user's rules for money when a delivery doesn't go to plan, and for
 // returns (2026-12-02):
@@ -121,7 +128,9 @@ settlementRouter.post('/admin/orders/:id/settle-failed', requireAuth, requireRol
   try {
     const { payDriver, reason } = adminSettleSchema.parse(req.body ?? {});
     const { order } = await assertOrderAccess(String(req.params.id), req.user!);
-    if (order.status !== 'RETURNED' || !['PENDING_VENDOR', 'DISPUTED'].includes(order.failedSettlement ?? '')) {
+    const backAtSeller = order.status === 'RETURNED';
+    const tripNotCollected = order.status === 'DELIVERY_FAILED' && Boolean(order.returnOfOrderId);
+    if (!(backAtSeller || tripNotCollected) || !['PENDING_VENDOR', 'DISPUTED'].includes(order.failedSettlement ?? '')) {
       throw new HttpError(409, 'This order has no failed delivery waiting to be settled');
     }
     const refunded = await refundOrder(order.id, req.user!.sub, `Failed delivery — IsleVendor: ${reason}`, { inFull: !payDriver });
@@ -146,7 +155,11 @@ settlementRouter.post('/admin/orders/:id/settle-failed', requireAuth, requireRol
 settlementRouter.get('/admin/settlements', requireAuth, requireRole(UserRole.ADMIN), async (_req, res, next) => {
   try {
     const orders = await prisma.order.findMany({
-      where: { status: 'RETURNED', failedSettlement: { in: ['DISPUTED', 'PENDING_VENDOR'] } },
+      where: {
+        failedSettlement: { in: ['DISPUTED', 'PENDING_VENDOR'] },
+        // A delivery that came back, or a return pickup the driver couldn't collect.
+        OR: [{ status: 'RETURNED' }, { status: 'DELIVERY_FAILED', returnOfOrderId: { not: null } }],
+      },
       orderBy: [{ failedSettlement: 'asc' }, { returnedAt: 'asc' }],
       take: 100,
       select: {
@@ -159,6 +172,7 @@ settlementRouter.get('/admin/settlements', requireAuth, requireRole(UserRole.ADM
         returnedAt: true,
         driverFeeJmd: true,
         totalPaidJmd: true,
+        returnOfOrderId: true,
         driver: { select: { fullName: true } },
         customer: { select: { fullName: true } },
         shop: { select: { shopName: true } },
@@ -184,9 +198,24 @@ export const returnWindowEnd = (order: Pick<Order, 'status' | 'deliveredAt'>) =>
   order.status === 'DELIVERED' && order.deliveredAt ? new Date(order.deliveredAt.getTime() + RETURN_WINDOW_DAYS * 24 * 3600_000) : null;
 
 /** A return, for the customer: where to bring it once approved. */
-async function returnView(r: { id: string; status: string; reason: string; note: string | null; declineReason: string | null; refundJmd: unknown; createdAt: Date; decidedAt: Date | null; receivedAt: Date | null }, order: Order) {
+async function returnView(
+  r: { id: string; status: string; method: string; reason: string; note: string | null; declineReason: string | null; refundJmd: unknown; createdAt: Date; decidedAt: Date | null; receivedAt: Date | null },
+  order: Order,
+) {
   const dropOff = r.status === 'APPROVED' ? await pickupPointOf(order) : null;
+  const trip = r.method === 'ISLEDASH_PICKUP' ? await returnTripOf(order.id) : null;
   return {
+    method: r.method,
+    // A paid IsleDash return pickup (lib/returnTrips.ts): its state, what it
+    // cost, and — once paid — the code the customer gives the driver.
+    pickup: trip && {
+      orderId: trip.id,
+      status: trip.status,
+      feeJmd: Number(trip.totalPaidJmd).toFixed(2),
+      checkoutPaymentId: trip.checkoutPaymentId,
+      code: trip.status === 'READY_FOR_PICKUP' && trip.deliveryCodeVersion && !trip.deliveryCodeLockedAt ? deliveryCodeOf(trip) : null,
+      locked: Boolean(trip.deliveryCodeLockedAt),
+    },
     id: r.id,
     status: r.status,
     reason: r.reason,
@@ -255,8 +284,8 @@ settlementRouter.post('/returns/:id/cancel', requireAuth, async (req, res, next)
 
 const sellerParams = z.object({ kind: z.enum(['shop', 'warehouse']), id: z.string().uuid() });
 
-// GET /api/returns/:kind/:id — a business's return requests, newest first.
-settlementRouter.get('/returns/:kind/:id', requireAuth, requireRole(...SELLER_ROLES), async (req, res, next) => {
+// GET /api/returns/by/:kind/:id — a business's return requests, newest first.
+settlementRouter.get('/returns/by/:kind/:id', requireAuth, requireRole(...SELLER_ROLES), async (req, res, next) => {
   try {
     const { kind, id } = sellerParams.parse(req.params);
     if (kind === 'warehouse') await assertWarehouseAccess(id, req.user!);
@@ -324,7 +353,22 @@ settlementRouter.post('/returns/:id/received', requireAuth, requireRole(...SELLE
     const { restock } = receivedSchema.parse(req.body ?? {});
     const { r, order } = await loadReturnForSeller(String(req.params.id), req.user!);
     if (r.status !== 'APPROVED') throw new HttpError(409, 'Approve the return first');
+    // A paid return pickup: the driver must have collected it first. One the
+    // customer never paid for is dropped (they brought it themselves).
+    const trip = await returnTripOf(order.id);
+    if (trip?.status === 'READY_FOR_PICKUP') throw new HttpError(409, 'The IsleDash driver hasn’t collected it from the customer yet');
     const refunded = await refundOrder(order.id, req.user!.sub, 'Returned by the customer');
+    if (trip?.status === 'AWAITING_PAYMENT') await prisma.order.update({ where: { id: trip.id }, data: { status: 'CANCELLED' } });
+    if (trip?.status === 'PICKED_UP') {
+      // The trip is done: the driver is paid like any delivery.
+      await prisma.$transaction(async (tx) => {
+        const done = await tx.order.updateMany({ where: { id: trip.id, status: 'PICKED_UP' }, data: { status: 'DELIVERED', deliveredAt: new Date() } });
+        if (!done.count) return;
+        await logTrackingEvent(tx, trip.id, 'DELIVERED', { note: 'Return delivered to the seller', postedBy: req.user!.sub });
+        await releaseEscrowForOrder(tx, trip.id);
+      });
+      if (trip.driverId) getSocketServer().to(`driver_${trip.driverId}`).emit('DRIVER_PAID', { orderId: trip.id });
+    }
     const refund = await prisma.refund.findUniqueOrThrow({ where: { orderId: order.id } });
     const updated = await prisma.$transaction(async (tx) => {
       const u = await tx.returnRequest.update({ where: { id: r.id }, data: { status: 'RECEIVED', receivedAt: new Date(), refundJmd: refund.amountJmd } });
@@ -346,3 +390,125 @@ settlementRouter.post('/returns/:id/received', requireAuth, requireRole(...SELLE
 });
 
 export { returnView };
+
+// ─── Paid IsleDash return pickups (lib/returnTrips.ts) ───────────────────
+
+/** An approved return of the signed-in customer's, with its order. */
+async function loadOwnApprovedReturn(returnId: string, customerId: string) {
+  const r = await prisma.returnRequest.findUnique({ where: { id: uuid(returnId, 'Return') }, include: { order: true } });
+  if (!r || r.customerId !== customerId) throw new HttpError(404, 'Return not found');
+  if (r.status !== 'APPROVED') throw new HttpError(409, 'The seller has to approve the return first');
+  return r;
+}
+
+// GET /api/returns/:id/isledash-quote — what an IsleDash return pickup
+// would cost the customer, from their address to the seller.
+settlementRouter.get('/returns/:id/isledash-quote', requireAuth, async (req, res, next) => {
+  try {
+    const r = await loadOwnApprovedReturn(String(req.params.id), req.user!.sub);
+    const q = await quoteReturnTrip(r.order);
+    res.json(q.available ? { available: true, feeJmd: q.feeJmd.toFixed(2) } : { available: false, reason: q.reason });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/returns/:id/isledash-pickup — the customer books (and pays for)
+// a driver to collect the return. Returns the card payment to complete.
+settlementRouter.post('/returns/:id/isledash-pickup', requireAuth, async (req, res, next) => {
+  try {
+    const r = await loadOwnApprovedReturn(String(req.params.id), req.user!.sub);
+    const trip = await bookReturnTrip(r.order);
+    await prisma.returnRequest.update({ where: { id: r.id }, data: { method: 'ISLEDASH_PICKUP' } });
+    const payment = await startCheckoutPayment(req.user!.sub, [trip.id], requestOrigin(req));
+    res.status(201).json({ tripOrderId: trip.id, feeJmd: Number(trip.totalPaidJmd).toFixed(2), payment });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const collectSchema = z.object({ code: z.string().trim().regex(/^\d{6}$/, 'The code is 6 digits') });
+
+// POST /api/dispatch/orders/:id/collect-return — the driver collects a
+// return from the customer, with the code the customer gives them. A job
+// nobody has yet is taken by the first eligible driver to collect it.
+// Five wrong codes lock it, as at a delivery.
+settlementRouter.post('/dispatch/orders/:id/collect-return', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
+  try {
+    const { code } = collectSchema.parse(req.body ?? {});
+    const driverId = req.user!.sub;
+    if (!(await isEligibleDriver(req.user!))) throw new HttpError(403, 'Your driver account is not approved for deliveries yet');
+    const trip = await prisma.order.findUnique({ where: { id: uuid(String(req.params.id), 'Order') } });
+    if (!trip?.returnOfOrderId || (trip.driverId && trip.driverId !== driverId)) throw new HttpError(404, 'Order not found');
+    if (trip.status !== 'READY_FOR_PICKUP') throw new HttpError(409, `This return can’t be collected now (status: ${trip.status.replaceAll('_', ' ')})`);
+    if (trip.deliveryCodeLockedAt) throw new HttpError(423, 'Too many wrong codes — the code is locked. Call IsleVendor.');
+
+    if (!codeMatches(trip, code)) {
+      const after = await prisma.order.update({ where: { id: trip.id }, data: { deliveryCodeAttempts: { increment: 1 } } });
+      if (after.deliveryCodeAttempts >= MAX_CODE_ATTEMPTS) {
+        await prisma.order.update({ where: { id: trip.id }, data: { deliveryCodeLockedAt: new Date() } });
+        await recordAuditEvent(req, { action: 'delivery.code_locked', targetType: 'Order', targetId: trip.id, metadata: { attempts: after.deliveryCodeAttempts, returnTrip: true } });
+        throw new HttpError(423, 'Too many wrong codes — the code is locked. Call IsleVendor.');
+      }
+      const left = MAX_CODE_ATTEMPTS - after.deliveryCodeAttempts;
+      throw new HttpError(400, `That code isn't right — ${left} ${left === 1 ? 'try' : 'tries'} left`);
+    }
+
+    if (!trip.driverId) {
+      if (!(await isAcceptedByOrderSeller(driverId, trip))) throw new HttpError(403, "You aren't one of this business's accepted drivers");
+      const problem = await driverFitProblem(driverId, needsOfOrder(trip));
+      if (problem) throw new HttpError(409, `Your vehicle can't take this: ${problem}`);
+      if (!(await claimJobForDriver(getSocketServer(), trip.id, driverId, 'Driver at the customer for the return', { pickedUp: false }))) {
+        throw new HttpError(409, 'Another driver just took this return');
+      }
+    }
+    const collected = await prisma.$transaction(async (tx) => {
+      const moved = await tx.order.updateMany({ where: { id: trip.id, driverId, status: 'READY_FOR_PICKUP' }, data: { status: 'PICKED_UP', deliveryCodeVerifiedAt: new Date() } });
+      if (!moved.count) throw new HttpError(409, 'This return was just collected');
+      await logTrackingEvent(tx, trip.id, 'PICKED_UP', { note: 'Return collected from the customer — code checked', postedBy: driverId });
+      return tx.order.findUniqueOrThrow({ where: { id: trip.id } });
+    });
+    getSocketServer().to(sellerRoom(collected)).emit('RETURN_UPDATED', { orderId: collected.returnOfOrderId });
+    getSocketServer().to(userRoom(collected.customerId)).emit('RETURN_UPDATED', { orderId: collected.returnOfOrderId });
+    res.json(collected);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const collectFailedSchema = z.object({
+  reason: z.enum(['CUSTOMER_UNAVAILABLE', 'WRONG_ADDRESS', 'REFUSED', 'UNSAFE_LOCATION', 'DAMAGED', 'OTHER']),
+  note: z.string().trim().max(500).optional(),
+});
+
+// POST /api/dispatch/orders/:id/collect-failed — the driver couldn't
+// collect the return. IsleVendor decides whether they're paid for the trip
+// (Admin → Disputes); the customer can book again.
+settlementRouter.post('/dispatch/orders/:id/collect-failed', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
+  try {
+    const { reason, note } = collectFailedSchema.parse(req.body ?? {});
+    const trip = await prisma.order.findUnique({ where: { id: uuid(String(req.params.id), 'Order') } });
+    if (!trip?.returnOfOrderId || trip.driverId !== req.user!.sub) throw new HttpError(404, 'Order not found');
+    const updated = await prisma.$transaction(async (tx) => {
+      const moved = await tx.order.updateMany({
+        where: { id: trip.id, status: 'READY_FOR_PICKUP', driverId: req.user!.sub },
+        data: {
+          status: 'DELIVERY_FAILED',
+          deliveryFailureReason: reason,
+          deliveryFailureNote: note || null,
+          deliveryFailedAt: new Date(),
+          deliveryAttempts: { increment: 1 },
+          failedSettlement: 'DISPUTED',
+          failedSettlementNote: `Couldn’t collect the return${note ? `: ${note}` : ''}`,
+        },
+      });
+      if (!moved.count) throw new HttpError(409, 'This return isn’t waiting to be collected');
+      await logTrackingEvent(tx, trip.id, 'DELIVERY_FAILED', { note: `Couldn’t collect the return (${reason.replaceAll('_', ' ').toLowerCase()})`, postedBy: req.user!.sub });
+      return tx.order.findUniqueOrThrow({ where: { id: trip.id } });
+    });
+    getSocketServer().to(userRoom(updated.customerId)).emit('RETURN_UPDATED', { orderId: updated.returnOfOrderId });
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});

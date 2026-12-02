@@ -601,6 +601,8 @@ warehouseRouter.get('/:warehouseId/orders', requireAuth, requireRole(UserRole.WA
     const orders = await prisma.order.findMany({
       where: {
         warehouseId: String(req.params.warehouseId),
+        // Return pickups aren't orders to pack; they show under Returns.
+        returnOfOrderId: null,
         ...(status ? { status: status as 'PACKING' | 'READY_FOR_PICKUP' | 'PICKED_UP' | 'DELIVERED' } : {}),
       },
       include: {

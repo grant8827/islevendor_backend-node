@@ -52,7 +52,9 @@ export async function sendDeliveryCode(orderId: string): Promise<{ texted: boole
   const what = order.shipmentNumber ? `shipment ${order.shipmentNumber}` : 'your IsleVendor order';
   const { sent } = await sendSms(
     order.customer.phoneNumber,
-    `IsleVendor: your IsleDash driver has ${what}. Your delivery code is ${code}. Give it to the driver only when your packages arrive.`,
+    order.returnOfOrderId
+      ? `IsleVendor: your IsleDash return pickup is booked. Your return code is ${code}. Give it to the driver when they collect the item.`
+      : `IsleVendor: your IsleDash driver has ${what}. Your delivery code is ${code}. Give it to the driver only when your packages arrive.`,
   );
   await prisma.order.update({ where: { id: orderId }, data: { deliveryCodeSentAt: new Date() } });
   getSocketServer().to(userRoom(order.customerId)).emit('DELIVERY_CODE_ISSUED', { orderId });

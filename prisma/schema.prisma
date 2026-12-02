@@ -1053,6 +1053,10 @@ model Order {
   // and how the money was settled once the package came back — the vendor
   // approves paying the driver, or disputes it for an admin to decide.
   deliveryAttempts        Int                    @default(0) @map("delivery_attempts")
+  // A paid IsleDash return pickup (modules/settlement): this order is the
+  // trip back, from the customer to the business, for that order. Its only
+  // charge is the delivery; the driver collects with the customer's code.
+  returnOfOrderId         String?                @map("return_of_order_id") @db.Uuid
   failedSettlement        FailedSettlement?      @map("failed_settlement")
   failedSettlementNote    String?                @map("failed_settlement_note")
   failedSettledAt         DateTime?              @map("failed_settled_at") @db.Timestamptz
@@ -1097,12 +1101,15 @@ model Order {
   packageScans    PackageScanEvent[]
   deliveryProof   DeliveryProof?
   returnRequest   ReturnRequest?
+  returnOf        Order?               @relation("ReturnTrip", fields: [returnOfOrderId], references: [id], onDelete: SetNull)
+  returnTrips     Order[]              @relation("ReturnTrip")
   pickupLocation  PickupLocation?      @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
   courierProvider CourierProvider?     @relation(fields: [courierProviderId], references: [id], onDelete: SetNull)
 
   checkoutPayment CheckoutPayment? @relation(fields: [checkoutPaymentId], references: [id], onDelete: SetNull)
 
   @@index([checkoutGroupId])
+  @@index([returnOfOrderId])
   @@index([checkoutPaymentId])
   @@index([wipayTransactionId])
   @@map("orders")
@@ -1960,6 +1967,8 @@ enum ReturnReason {
 enum ReturnMethod {
   // The customer brings it back to the business.
   DROP_OFF
+  // The customer pays for an IsleDash driver to collect it (a return-trip order).
+  ISLEDASH_PICKUP
 }
 
 enum ReturnStatus {

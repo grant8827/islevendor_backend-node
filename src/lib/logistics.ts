@@ -236,7 +236,30 @@ export const scheduleData = (s: PickupScheduleInput) => ({
 export const waitsForWindow = (o: Pick<Order, 'pickupWindowStart'>, now = Date.now()) => Boolean(o.pickupWindowStart && o.pickupWindowStart.getTime() > now + SCHEDULE_LEAD_MS);
 
 /** The pickup point of an order: its location, or the business's own address. */
-export async function pickupPointOf(order: Pick<Order, 'pickupLocationId' | 'shopId' | 'warehouseId' | 'pickupContactName' | 'pickupContactPhone' | 'pickupNotes'>): Promise<PickupPoint | null> {
+export async function pickupPointOf(
+  order: Pick<Order, 'pickupLocationId' | 'shopId' | 'warehouseId' | 'pickupContactName' | 'pickupContactPhone' | 'pickupNotes'> & { returnOfOrderId?: string | null },
+): Promise<PickupPoint | null> {
+  // A return trip (lib/returnTrips.ts) is collected from the customer: the
+  // address the original order was delivered to.
+  if (order.returnOfOrderId) {
+    const original = await prisma.order.findUnique({
+      where: { id: order.returnOfOrderId },
+      select: { deliveryAddress: true, deliveryParish: true, deliveryLatitude: true, deliveryLongitude: true, customer: { select: { fullName: true, phoneNumber: true } } },
+    });
+    if (original) {
+      return {
+        name: `${original.customer.fullName} (return)`,
+        address: original.deliveryAddress,
+        parish: original.deliveryParish,
+        latitude: original.deliveryLatitude === null ? null : Number(original.deliveryLatitude),
+        longitude: original.deliveryLongitude === null ? null : Number(original.deliveryLongitude),
+        contactName: original.customer.fullName,
+        phoneNumber: original.customer.phoneNumber,
+        instructions: 'Collect the return from the customer — ask for their return code',
+        openingHours: null,
+      };
+    }
+  }
   let point: PickupPoint | null = null;
   if (order.pickupLocationId) {
     const loc = await prisma.pickupLocation.findUnique({ where: { id: order.pickupLocationId } });

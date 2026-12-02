@@ -185,6 +185,7 @@ dispatchRouter.post('/orders/:id/delivered', requireAuth, requireRole(UserRole.D
       throw new HttpError(409, `This order can't be marked delivered (status: ${order.status.replaceAll('_', ' ')}) — scan the label when you collect it first`);
     }
     // Every package scanned at the door (lib/packages.ts). Older orders have none.
+    if (order.returnOfOrderId) throw new HttpError(409, 'The business confirms a return when it’s back with them');
     // Orders with packages finish with the customer's code and a signature
     // (POST /dispatch/orders/:id/complete-delivery); older ones with a photo.
     if (await prisma.orderPackage.count({ where: { orderId: order.id } })) {
@@ -460,6 +461,7 @@ dispatchRouter.get('/jobs', requireAuth, requireRole(UserRole.DRIVER), async (re
         shop: { select: { shopName: true, addressLine: true, pickupAddress: true, parish: true } },
         warehouse: { select: { name: true, addressLine: true, parish: true } },
         pickupLocation: true,
+        returnOf: { select: { deliveryAddress: true, deliveryParish: true, customer: { select: { fullName: true } }, items: { select: { title: true } } } },
       },
       orderBy: [{ isExpress: 'desc' }, { createdAt: 'asc' }],
       take: JOB_BOARD_LIMIT * 2,
@@ -471,10 +473,13 @@ dispatchRouter.get('/jobs', requireAuth, requireRole(UserRole.DRIVER), async (re
       jobs.push({
         id: o.id,
         isExpress: o.isExpress,
-        itemTitle: summarizeItems(o.items),
+        itemTitle: o.returnOf ? `Return: ${summarizeItems(o.returnOf.items)}` : summarizeItems(o.items),
         units: o.quantity,
-        pickupFrom: o.shop ? o.shop.shopName : (o.warehouse?.name ?? null),
-        pickupAddress: o.pickupLocation
+        isReturnTrip: Boolean(o.returnOf),
+        pickupFrom: o.returnOf ? `A return — ${o.returnOf.customer.fullName}` : o.shop ? o.shop.shopName : (o.warehouse?.name ?? null),
+        pickupAddress: o.returnOf
+          ? `${o.returnOf.deliveryAddress}${o.returnOf.deliveryParish ? `, ${o.returnOf.deliveryParish}` : ''} → back to ${o.shop?.shopName ?? o.warehouse?.name}`
+          : o.pickupLocation
           ? `${o.pickupLocation.name} — ${[o.pickupLocation.addressLine, o.pickupLocation.town].filter(Boolean).join(', ')}, ${o.pickupLocation.parish}`
           : o.shop
             ? `${o.shop.pickupAddress || o.shop.addressLine}, ${o.shop.parish}`

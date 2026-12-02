@@ -98,6 +98,7 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
       shop: { select: { shopName: true, addressLine: true, pickupAddress: true, parish: true } },
       warehouse: { select: { name: true, addressLine: true, parish: true } },
       pickupLocation: true,
+      returnOf: { select: { deliveryAddress: true, deliveryParish: true, items: { select: { title: true } } } },
       // Each box to scan at pickup and at the door (lib/packages.ts).
       packages: {
         where: { status: { not: 'CANCELLED' } },
@@ -125,7 +126,7 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
       id: o.id,
       // READY_FOR_PICKUP: go to the seller and scan the label; PICKED_UP: on the way.
       status: o.status,
-      itemTitle: summarizeItems(o.items),
+      itemTitle: o.returnOf ? `Return: ${summarizeItems(o.returnOf.items)}` : summarizeItems(o.items),
       itemImageUrl: o.items[0]?.imageUrl ?? null,
       items: o.items.map(toItemView),
       sellerName: o.resellerStore?.storeName ?? o.shop?.shopName ?? null,
@@ -149,9 +150,14 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
       proofOfDeliveryType: o.proofOfDeliveryType,
       proofOfDeliveryCheck: o.proofOfDeliveryCheck,
       // Where to collect it.
-      pickupFrom: o.shop ? o.shop.shopName : (o.warehouse?.name ?? null),
+      // A return pickup (lib/returnTrips.ts): collected from the customer,
+      // taken to the business.
+      isReturnTrip: Boolean(o.returnOfOrderId),
+      pickupFrom: o.returnOfOrderId ? `${o.customer.fullName} (return)` : o.shop ? o.shop.shopName : (o.warehouse?.name ?? null),
       // The pickup location the seller chose (lib/logistics.ts), else its own address.
-      pickupAddress: o.pickupLocation
+      pickupAddress: o.returnOf
+        ? `${o.returnOf.deliveryAddress}${o.returnOf.deliveryParish ? `, ${o.returnOf.deliveryParish}` : ''}`
+        : o.pickupLocation
         ? `${o.pickupLocation.name} — ${[o.pickupLocation.addressLine, o.pickupLocation.community, o.pickupLocation.town].filter(Boolean).join(', ')}, ${o.pickupLocation.parish}`
         : o.shop
           ? `${o.shop.pickupAddress || o.shop.addressLine}, ${o.shop.parish}`

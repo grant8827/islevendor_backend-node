@@ -139,7 +139,7 @@ describe('failed-delivery settlement and returns', () => {
     assert.equal((await call('POST', `/orders/${order.id}/returns`, customer, { reason: 'OTHER' })).status, 409, 'once');
     assert.equal((await call('POST', `/orders/${order.id}/returns`, owner, { reason: 'OTHER' })).status, 404);
 
-    const list = (await call('GET', `/returns/shop/${shopId}?status=REQUESTED`, owner)).body.returns;
+    const list = (await call('GET', `/returns/by/shop/${shopId}?status=REQUESTED`, owner)).body.returns;
     assert.ok(list.some((r: any) => r.id === ask.body.id));
     assert.equal((await call('POST', `/returns/${ask.body.id}/received`, owner, {})).status, 409, 'approve first');
     assert.equal((await call('POST', `/returns/${ask.body.id}/decide`, owner, { approve: false })).status, 400, 'a decline needs a reason');
@@ -186,5 +186,75 @@ describe('failed-delivery settlement and returns', () => {
     const legs = await legsOf(order.id);
     assert.equal(legs.STORE, d(order.vendorShippingJmd).negated().toFixed(2), 'what it owes comes off its next withdrawal');
     assert.equal(d((await prisma.refund.findUniqueOrThrow({ where: { orderId: order.id } })).amountJmd).toFixed(2), d(order.totalPaidJmd).toFixed(2), 'the customer paid nothing for delivery, so gets it all back');
+  });
+
+  /** A delivered order with an approved return, as the customer would have it. */
+  async function approvedReturn() {
+    const order = await paidOrder();
+    await prisma.order.update({ where: { id: order.id }, data: { driverId: driver.id, status: 'DELIVERED', deliveredAt: new Date() } });
+    await prisma.$transaction((tx) => releaseEscrowForOrder(tx, order.id));
+    const ask = await call('POST', `/orders/${order.id}/returns`, customer, { reason: 'DAMAGED' });
+    await call('POST', `/returns/${ask.body.id}/decide`, owner, { approve: true });
+    return { order, returnId: ask.body.id as string };
+  }
+
+  it('lets the customer pay for an IsleDash pickup of a return; the driver collects with their code', async () => {
+    const { order, returnId } = await approvedReturn();
+    const quote = await call('GET', `/returns/${returnId}/isledash-quote`, customer);
+    assert.equal(quote.status, 200, JSON.stringify(quote.body));
+    assert.equal(quote.body.available, true);
+    assert.equal((await call('GET', `/returns/${returnId}/isledash-quote`, owner)).status, 404);
+
+    const booked = await call('POST', `/returns/${returnId}/isledash-pickup`, customer);
+    assert.equal(booked.status, 201, JSON.stringify(booked.body));
+    assert.equal(booked.body.feeJmd, quote.body.feeJmd);
+    const tripId = booked.body.tripOrderId as string;
+    assert.equal((await call('POST', `/returns/${returnId}/isledash-pickup`, customer)).body.tripOrderId, tripId, 'the same trip until it’s paid');
+    // Return trips aren't orders: not in the customer's list, nor the seller's.
+    assert.ok(!(await call('GET', '/orders/mine', customer)).body.some((o: any) => o.id === tripId));
+    assert.ok(!(await call('GET', `/shop/${shopId}/orders`, owner)).body.some((o: any) => o.id === tripId));
+
+    await payOrders(server, [tripId]);
+    const trip = await prisma.order.findUniqueOrThrow({ where: { id: tripId } });
+    assert.equal(trip.status, 'READY_FOR_PICKUP', 'nothing to pack');
+    assert.ok(trip.pickupOfferedAt, 'offered to the seller’s drivers');
+    const view = (await call('GET', `/orders/${order.id}/returns`, customer)).body.request;
+    assert.equal(view.method, 'ISLEDASH_PICKUP');
+    assert.match(view.pickup.code, /^\d{6}$/);
+
+    // The driver sees it as a return to collect from the customer.
+    const job = (await call('GET', '/dispatch/jobs', driver)).body.jobs.find((j: any) => j.id === tripId);
+    assert.equal(job.isReturnTrip, true);
+    assert.match(job.pickupAddress, /1 Main Street/);
+
+    assert.equal((await call('POST', `/returns/${returnId}/received`, owner, {})).status, 409, 'not collected yet');
+    const wrong = view.pickup.code === '000000' ? '111111' : '000000';
+    assert.equal((await call('POST', `/dispatch/orders/${tripId}/collect-return`, driver, { code: wrong })).status, 400);
+    const collected = await call('POST', `/dispatch/orders/${tripId}/collect-return`, driver, { code: view.pickup.code });
+    assert.equal(collected.status, 200, JSON.stringify(collected.body));
+    assert.equal(collected.body.status, 'PICKED_UP');
+    assert.equal(collected.body.driverId, driver.id, 'collecting claims the job');
+
+    const back = await call('POST', `/returns/${returnId}/received`, owner, {});
+    assert.equal(back.status, 200, JSON.stringify(back.body));
+    const done = await prisma.order.findUniqueOrThrow({ where: { id: tripId } });
+    assert.equal(done.status, 'DELIVERED');
+    assert.equal((await legsOf(tripId)).DRIVER, d(trip.driverFeeJmd).toFixed(2), 'the driver is paid for the trip');
+    assert.equal((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).status, 'REFUNDED', 'the customer gets the item cost back');
+  });
+
+  it('sends a return the driver couldn’t collect to IsleVendor to decide', async () => {
+    const { returnId } = await approvedReturn();
+    const tripId = (await call('POST', `/returns/${returnId}/isledash-pickup`, customer)).body.tripOrderId;
+    await payOrders(server, [tripId]);
+    await prisma.order.update({ where: { id: tripId }, data: { driverId: driver.id } });
+    const failed = await call('POST', `/dispatch/orders/${tripId}/collect-failed`, driver, { reason: 'CUSTOMER_UNAVAILABLE' });
+    assert.equal(failed.status, 200, JSON.stringify(failed.body));
+    assert.ok((await call('GET', '/admin/settlements', admin)).body.orders.some((o: any) => o.id === tripId));
+    const ruled = await call('POST', `/admin/orders/${tripId}/settle-failed`, admin, { payDriver: false, reason: 'Customer was home; refund the trip' });
+    assert.equal(ruled.status, 200, JSON.stringify(ruled.body));
+    assert.equal(d((await prisma.refund.findUniqueOrThrow({ where: { orderId: tripId } })).amountJmd).toFixed(2), d(failed.body.totalPaidJmd).toFixed(2), 'the trip refunded');
+    // The customer can book again.
+    assert.equal((await call('POST', `/returns/${returnId}/isledash-pickup`, customer)).status, 201);
   });
 });

@@ -299,6 +299,8 @@ shopRouter.get('/:shopId/orders', requireAuth, requireRole(UserRole.STORE, UserR
     const orders = await prisma.order.findMany({
       where: {
         shopId: String(req.params.shopId),
+        // Return pickups aren't orders to pack; they show under Returns.
+        returnOfOrderId: null,
         ...(status ? { status: status as 'PACKING' | 'READY_FOR_PICKUP' | 'PICKED_UP' | 'DELIVERED' } : {}),
       },
       include: {

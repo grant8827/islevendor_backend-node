@@ -757,7 +757,8 @@ ordersRouter.post('/', requireAuth, requireRole(UserRole.CUSTOMER, UserRole.ADMI
 ordersRouter.get('/mine', requireAuth, async (req, res, next) => {
   try {
     const orders = await prisma.order.findMany({
-      where: { customerId: req.user!.sub },
+      // Return pickups show on the order they return (modules/settlement), not as orders.
+      where: { customerId: req.user!.sub, returnOfOrderId: null },
       include: {
         items: ITEMS_IN_ORDER,
         ratings: true,
