@@ -87,6 +87,8 @@ model User {
   returnRequests       ReturnRequest[]      @relation("ReturnRequestCustomer")
   auditEvents          AuditEvent[]         @relation("AuditActor")
   applicationMessages  ApplicationMessage[] @relation("ApplicationMessageSender")
+  orderMessagesSent    OrderMessage[]       @relation("OrderMessageSender")
+  orderMessagesDriven  OrderMessage[]       @relation("OrderMessageDriver")
   payoutAccount        PayoutAccount?
   checkoutPayments     CheckoutPayment[]    @relation("CheckoutPayments")
   address              CustomerAddress?
@@ -884,6 +886,46 @@ model ApplicationMessage {
   @@map("application_messages")
 }
 
+// Who someone writes as in an order's chats. SELLER is the business that
+// fills the order: the shop on a STORE order, the warehouse (owner or any
+// team member) on an AFFILIATE order. RESELLER is the reseller whose store
+// sold it (not a warehouse's own house store, which is the SELLER).
+enum OrderChatSide {
+  CUSTOMER
+  DRIVER
+  SELLER
+  RESELLER
+}
+
+// One message in a private two-person chat about an order
+// (modules/messages). A chat is the order plus the pair of sides, plus the
+// driver when one side is DRIVER, so a reassigned order starts a fresh chat
+// with the new driver and the old one keeps only their own history.
+model OrderMessage {
+  id           String        @id @default(uuid()) @db.Uuid
+  orderId      String        @map("order_id") @db.Uuid
+  fromSide     OrderChatSide @map("from_side")
+  toSide       OrderChatSide @map("to_side")
+  // "CUSTOMER:DRIVER" — the two sides in enum order, so both directions
+  // share one key.
+  pairKey      String        @map("pair_key")
+  // The driver in this chat, when either side is DRIVER.
+  driverUserId String?       @map("driver_user_id") @db.Uuid
+  senderUserId String?       @map("sender_user_id") @db.Uuid
+  body         String
+  // When anyone on the receiving side first opened it.
+  readAt       DateTime?     @map("read_at") @db.Timestamptz
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz
+
+  order  Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  sender User? @relation("OrderMessageSender", fields: [senderUserId], references: [id], onDelete: SetNull)
+  driver User? @relation("OrderMessageDriver", fields: [driverUserId], references: [id], onDelete: SetNull)
+
+  @@index([orderId, pairKey, createdAt])
+  @@index([driverUserId, createdAt])
+  @@map("order_messages")
+}
+
 enum ProofOfDeliveryType {
   PACKAGE_WITH_ID
   PACKAGE_WITH_RECIPIENT
@@ -1101,6 +1143,7 @@ model Order {
   // orderId unique constraint on Refund makes this a true 1:1).
   refund          Refund?
   trackingEvents  OrderTrackingEvent[]
+  messages        OrderMessage[]
   paymentEvents   PaymentEvent[]
   packages        OrderPackage[]
   packageScans    PackageScanEvent[]

@@ -762,7 +762,7 @@ ordersRouter.get('/mine', requireAuth, async (req, res, next) => {
       include: {
         items: ITEMS_IN_ORDER,
         ratings: true,
-        resellerStore: { select: { storeName: true } },
+        resellerStore: { select: { storeName: true, userId: true } },
         shop: { select: { shopName: true } },
         // Tracking numbers and where each box is — never label codes.
         packages: { where: { status: { not: 'CANCELLED' } }, orderBy: { sequence: 'asc' }, select: { trackingNumber: true, sequence: true, status: true, pickedUpAt: true, deliveredAt: true } },
@@ -795,6 +795,14 @@ ordersRouter.get('/mine', requireAuth, async (req, res, next) => {
           // Where an unpaid order's "Pay now" goes (the payment status page).
           checkoutPaymentId: o.checkoutPaymentId,
           sellerName: o.resellerStore?.storeName ?? o.shop?.shopName ?? null,
+          // Who the customer can message about it (modules/messages): the
+          // seller always once paid; a driver once assigned; a reseller only
+          // on a reseller's own store. No ids or contact details.
+          messaging: {
+            open: o.status !== 'AWAITING_PAYMENT',
+            driver: Boolean(o.driverId),
+            reseller: Boolean(o.resellerStore?.userId),
+          },
           items: o.items.map((item) => {
             const rating = ratingOf(item.storeListingId ?? item.shopProductId);
             return { ...toItemView(item), myRating: rating?.rating ?? null, myComment: rating?.comment ?? null };
