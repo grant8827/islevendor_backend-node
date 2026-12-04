@@ -47,6 +47,8 @@ import { PARISHES, canonicalParish, nearestParish, type Parish } from '../../lib
 import { CARD_FEE_PAID_BY, startCheckoutPayment } from '../payments/payments.service.js';
 import { requestOrigin } from '../payments/payments.routes.js';
 import { formatAddress, mapPinSchema } from '../../lib/customerAddress.js';
+import { customerCodeView } from '../../lib/deliveryCode.js';
+import { returnWindowEnd } from '../settlement/settlement.routes.js';
 import { ITEMS_IN_ORDER, summarizeItems, toItemView } from '../../lib/orderItems.js';
 
 export const ordersRouter = Router();
@@ -755,12 +757,17 @@ ordersRouter.post('/', requireAuth, requireRole(UserRole.CUSTOMER, UserRole.ADMI
 ordersRouter.get('/mine', requireAuth, async (req, res, next) => {
   try {
     const orders = await prisma.order.findMany({
-      where: { customerId: req.user!.sub },
+      // Return pickups show on the order they return (modules/settlement), not as orders.
+      where: { customerId: req.user!.sub, returnOfOrderId: null },
       include: {
         items: ITEMS_IN_ORDER,
         ratings: true,
-        resellerStore: { select: { storeName: true } },
+        resellerStore: { select: { storeName: true, userId: true } },
         shop: { select: { shopName: true } },
+        // Tracking numbers and where each box is — never label codes.
+        packages: { where: { status: { not: 'CANCELLED' } }, orderBy: { sequence: 'asc' }, select: { trackingNumber: true, sequence: true, status: true, pickedUpAt: true, deliveredAt: true } },
+        deliveryProof: { select: { receiptNumber: true } },
+        returnRequest: { select: { id: true, status: true, reason: true, declineReason: true, refundJmd: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -777,9 +784,25 @@ ordersRouter.get('/mine', requireAuth, async (req, res, next) => {
           deliveryMethod: o.deliveryMethod,
           isExpress: o.isExpress,
           deliveryAddress: o.deliveryAddress,
+          shipmentNumber: o.shipmentNumber,
+          packages: o.packages,
+          // The code to give the driver at the door, while it's on the way.
+          deliveryCode: customerCodeView(o),
+          receiptNumber: o.deliveryProof?.receiptNumber ?? null,
+          // Returns (modules/settlement): until when one can be asked for, and any request.
+          returnableUntil: returnWindowEnd(o),
+          returnRequest: o.returnRequest,
           // Where an unpaid order's "Pay now" goes (the payment status page).
           checkoutPaymentId: o.checkoutPaymentId,
           sellerName: o.resellerStore?.storeName ?? o.shop?.shopName ?? null,
+          // Who the customer can message about it (modules/messages): the
+          // seller always once paid; a driver once assigned; a reseller only
+          // on a reseller's own store. No ids or contact details.
+          messaging: {
+            open: o.status !== 'AWAITING_PAYMENT',
+            driver: Boolean(o.driverId),
+            reseller: Boolean(o.resellerStore?.userId),
+          },
           items: o.items.map((item) => {
             const rating = ratingOf(item.storeListingId ?? item.shopProductId);
             return { ...toItemView(item), myRating: rating?.rating ?? null, myComment: rating?.comment ?? null };

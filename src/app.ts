@@ -12,8 +12,14 @@ import { commerceRouter } from './modules/commerce/commerce.routes.js';
 import { ordersRouter } from './modules/orders/orders.routes.js';
 import { ledgerRouter } from './modules/ledger/ledger.routes.js';
 import { dispatchRouter } from './modules/dispatch/dispatch.routes.js';
+import { packagesRouter } from './modules/packages/packages.routes.js';
+import { logisticsRouter } from './modules/logistics/logistics.routes.js';
+import { settlementRouter } from './modules/settlement/settlement.routes.js';
+import { driverApiRouter } from './modules/driverApi/driverApi.routes.js';
+import { adminDeliveriesRouter } from './modules/admin/deliveries.routes.js';
 import { registerDispatchGateway } from './modules/dispatch/dispatch.gateway.js';
 import { authorizationRouter } from './modules/authorization/authorization.routes.js';
+import { orderMessagesRouter } from './modules/messages/orderMessages.routes.js';
 import { deliveryRouter } from './modules/delivery/delivery.routes.js';
 import { uploadsRouter, UPLOADS_DIR } from './modules/uploads/uploads.routes.js';
 import { shopRouter } from './modules/shop/shop.routes.js';
@@ -38,6 +44,9 @@ app.use(cors({ origin: corsOrigins, credentials: true }));
 // The raw bytes are kept alongside the parsed body: a webhook signature is
 // computed over exactly what was sent (see ledger.service.ts's
 // processWiPayPayoutWebhook), not over a re-serialised object.
+// A delivery signature (a PNG) is bigger than the usual JSON body.
+app.use('/api/dispatch/orders/:id/complete-delivery', express.json({ limit: '400kb' }));
+app.use(['/api/driver/deliveries/:id/complete', '/api/driver/deliveries/:id/proof/signature'], express.json({ limit: '400kb' }));
 app.use(
   express.json({
     verify: (req, _res, buf) => {
@@ -66,12 +75,22 @@ app.use('/api/commerce', commerceRouter);
 app.use('/api/orders', ordersRouter);
 app.use('/api/ledger', ledgerRouter);
 app.use('/api/dispatch', dispatchRouter);
+// Shipment packages, labels and scans: /api/dispatch/... and /api/admin/...
+app.use('/api', packagesRouter);
+app.use('/api/logistics', logisticsRouter);
+// Failed-delivery settlement and returns: /api/dispatch, /api/admin, /api/orders, /api/returns.
+app.use('/api', settlementRouter);
+// The IsleDash driver app's API and its OpenAPI contract (/api/driver/openapi.json).
+app.use('/api/driver', driverApiRouter);
 app.use('/api/authorizations', authorizationRouter);
 app.use('/api/delivery-applications', deliveryRouter);
+app.use('/api/messages', orderMessagesRouter);
 app.use('/api/uploads', uploadsRouter);
 app.use('/api/shop', shopRouter);
 app.use('/api/ratings', ratingsRouter);
 app.use('/api/drivers', driversRouter);
+// Admin → Deliveries (before the main admin router, which covers the rest of /api/admin).
+app.use('/api/admin', adminDeliveriesRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/shipping', shippingRouter);
 app.use('/api/hero-slides', heroSlidesRouter);

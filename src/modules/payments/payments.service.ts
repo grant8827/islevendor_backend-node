@@ -300,7 +300,21 @@ export async function confirmPayment(paymentId: string, transactionId: string, p
     if (!paidOrders.length) console.error(`[wipay] payment ${paymentId} (${transactionId}) paid for orders already paid — needs a refund`);
     return paidOrders;
   });
-  credited.forEach(notifySellerOfPaidOrder);
+  for (const order of credited) {
+    if (!order.returnOfOrderId) {
+      notifySellerOfPaidOrder(order);
+      continue;
+    }
+    // A paid return pickup (lib/returnTrips.ts): the customer gets their
+    // code, and the business's drivers near the customer get the job.
+    try {
+      const [{ sendDeliveryCode }, { offerReadyOrder }] = await Promise.all([import('../../lib/deliveryCode.js'), import('../dispatch/dispatch.routes.js')]);
+      await sendDeliveryCode(order.id);
+      await offerReadyOrder(order);
+    } catch (err) {
+      console.error(`[returns] return trip ${order.id} paid, but couldn’t notify:`, (err as Error).message);
+    }
+  }
   return credited;
 }
 

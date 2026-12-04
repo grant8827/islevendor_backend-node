@@ -225,3 +225,18 @@ export async function payOrders(server: TestServer, orderIds: string[]) {
   });
   return { ...res, payment };
 }
+
+/**
+ * Sets up an order's packages, prints their labels and confirms they're
+ * attached — what an IsleDash order needs before it can be marked ready
+ * (lib/packages.ts). Returns the printed labels.
+ */
+export async function prepareLabels(server: TestServer, token: string, orderId: string, packages: Record<string, unknown>[] = [{ weightLb: 1 }]) {
+  const put = await api(server, `/dispatch/orders/${orderId}/packages`, { method: 'PUT', token, body: { packages } });
+  if (put.status !== 200) throw new Error(`packages: ${put.status} ${JSON.stringify(put.body)}`);
+  const labels = await api(server, `/dispatch/orders/${orderId}/labels`, { method: 'POST', token });
+  if (labels.status !== 200) throw new Error(`labels: ${labels.status} ${JSON.stringify(labels.body)}`);
+  const attached = await api(server, `/dispatch/orders/${orderId}/labels-attached`, { method: 'POST', token, body: { confirmed: true } });
+  if (attached.status !== 200) throw new Error(`attached: ${attached.status} ${JSON.stringify(attached.body)}`);
+  return labels.body.labels as { packageId: string; trackingNumber: string; code: string }[];
+}

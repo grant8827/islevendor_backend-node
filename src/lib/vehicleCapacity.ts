@@ -150,8 +150,12 @@ export interface PackageNeeds {
   refrigerated: boolean;
 }
 
-export const needsOfOrder = (o: { deliveryWeightLb: Num; packageLongestSideIn: Num; needsRefrigeration: boolean }): PackageNeeds => ({
-  weightLb: o.deliveryWeightLb,
+// Packed weight (lib/packages.ts) counts once the seller has weighed the
+// packages, when it's more than what was quoted.
+const heavier = (a: Num | undefined, b: Num | undefined): Num => (a === null || a === undefined ? (b ?? null) : b === null || b === undefined ? a : Decimal.max(dec(a), dec(b)));
+
+export const needsOfOrder = (o: { deliveryWeightLb: Num; packageLongestSideIn: Num; needsRefrigeration: boolean; packedWeightLb?: Num }): PackageNeeds => ({
+  weightLb: heavier(o.deliveryWeightLb, o.packedWeightLb),
   longestSideIn: o.packageLongestSideIn,
   refrigerated: o.needsRefrigeration,
 });

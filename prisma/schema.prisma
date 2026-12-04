@@ -81,8 +81,14 @@ model User {
   productRatings       ProductRating[]
   refundsIssued        Refund[]             @relation("RefundInitiator")
   trackingEventsPosted OrderTrackingEvent[] @relation("TrackingEventPoster")
+  packageScans         PackageScanEvent[]   @relation("PackageScanActor")
+  syncEvents           DriverSyncEvent[]    @relation("DriverSyncActor")
+  deliveryProofs       DeliveryProof[]      @relation("DeliveryProofDriver")
+  returnRequests       ReturnRequest[]      @relation("ReturnRequestCustomer")
   auditEvents          AuditEvent[]         @relation("AuditActor")
   applicationMessages  ApplicationMessage[] @relation("ApplicationMessageSender")
+  orderMessagesSent    OrderMessage[]       @relation("OrderMessageSender")
+  orderMessagesDriven  OrderMessage[]       @relation("OrderMessageDriver")
   payoutAccount        PayoutAccount?
   checkoutPayments     CheckoutPayment[]    @relation("CheckoutPayments")
   address              CustomerAddress?
@@ -206,6 +212,10 @@ model DriverProfile {
 
   slaAcceptedAt   DateTime?       @map("sla_accepted_at") @db.Timestamptz
   applicantStatus ApplicantStatus @default(PENDING_REVIEW) @map("applicant_status")
+  // Suspended by IsleVendor (Admin → Deliveries): no jobs until reactivated.
+  suspendedAt     DateTime?       @map("suspended_at") @db.Timestamptz
+  suspendedReason String?         @map("suspended_reason")
+  suspendedBy     String?         @map("suspended_by") @db.Uuid
   // Public-facing "IV-DRV-XXXXXX" reference from the onboarding success
   // screen — nullable because drivers created before this field existed
   // (or seeded directly) never got one.
@@ -319,6 +329,9 @@ model Warehouse {
   authorizations       ResellerAuthorization[]
   deliveryApplications DeliveryApplication[]
   vacancies            Vacancy[]
+  pickupLocations      PickupLocation[]
+  packagingTemplates   PackagingTemplate[]
+  courierProviders     CourierProvider[]
   houseStore           ResellerStore?          @relation("HouseStore")
   members              WarehouseMember[]
 
@@ -453,9 +466,13 @@ model MasterProduct {
   isActive                   Boolean          @default(true) @map("is_active")
   createdAt                  DateTime         @default(now()) @map("created_at") @db.Timestamptz
 
-  warehouse Warehouse              @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
-  listings  StoreListing[]
-  grants    ResellerProductGrant[]
+  warehouse        Warehouse       @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  // Where it's collected from, when not the business's default (PickupLocation).
+  pickupLocationId String?         @map("pickup_location_id") @db.Uuid
+  pickupLocation   PickupLocation? @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
+
+  listings StoreListing[]
+  grants   ResellerProductGrant[]
 
   @@map("master_products")
 }
@@ -698,6 +715,9 @@ model Shop {
   products             ShopProduct[]
   orders               Order[]
   deliveryApplications DeliveryApplication[]
+  pickupLocations      PickupLocation[]
+  packagingTemplates   PackagingTemplate[]
+  courierProviders     CourierProvider[]
 
   @@map("shops")
 }
@@ -740,7 +760,11 @@ model ShopProduct {
   isActive                   Boolean      @default(true) @map("is_active")
   createdAt                  DateTime     @default(now()) @map("created_at") @db.Timestamptz
 
-  shop       Shop            @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  shop             Shop            @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  // Where it's collected from, when not the shop's default (PickupLocation).
+  pickupLocationId String?         @map("pickup_location_id") @db.Uuid
+  pickupLocation   PickupLocation? @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
+
   orders     Order[]
   orderItems OrderItem[]
   ratings    ProductRating[]
@@ -860,6 +884,46 @@ model ApplicationMessage {
 
   @@index([applicationId, createdAt])
   @@map("application_messages")
+}
+
+// Who someone writes as in an order's chats. SELLER is the business that
+// fills the order: the shop on a STORE order, the warehouse (owner or any
+// team member) on an AFFILIATE order. RESELLER is the reseller whose store
+// sold it (not a warehouse's own house store, which is the SELLER).
+enum OrderChatSide {
+  CUSTOMER
+  DRIVER
+  SELLER
+  RESELLER
+}
+
+// One message in a private two-person chat about an order
+// (modules/messages). A chat is the order plus the pair of sides, plus the
+// driver when one side is DRIVER, so a reassigned order starts a fresh chat
+// with the new driver and the old one keeps only their own history.
+model OrderMessage {
+  id           String        @id @default(uuid()) @db.Uuid
+  orderId      String        @map("order_id") @db.Uuid
+  fromSide     OrderChatSide @map("from_side")
+  toSide       OrderChatSide @map("to_side")
+  // "CUSTOMER:DRIVER" — the two sides in enum order, so both directions
+  // share one key.
+  pairKey      String        @map("pair_key")
+  // The driver in this chat, when either side is DRIVER.
+  driverUserId String?       @map("driver_user_id") @db.Uuid
+  senderUserId String?       @map("sender_user_id") @db.Uuid
+  body         String
+  // When anyone on the receiving side first opened it.
+  readAt       DateTime?     @map("read_at") @db.Timestamptz
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz
+
+  order  Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  sender User? @relation("OrderMessageSender", fields: [senderUserId], references: [id], onDelete: SetNull)
+  driver User? @relation("OrderMessageDriver", fields: [driverUserId], references: [id], onDelete: SetNull)
+
+  @@index([orderId, pairKey, createdAt])
+  @@index([driverUserId, createdAt])
+  @@map("order_messages")
 }
 
 enum ProofOfDeliveryType {
@@ -994,6 +1058,56 @@ model Order {
   trackingUrl             String?                @map("tracking_url")
   // What the business paid that courier (its own cost, for its shipping report).
   courierCostJmd          Decimal?               @map("courier_cost_jmd") @db.Decimal(12, 2)
+  // Shipments and packages (lib/packages.ts). The order is the shipment: its
+  // number is given when the seller first sets up its packages, which only
+  // happens once it's paid. Labels must be printed and confirmed attached
+  // before an IsleDash order can be marked ready.
+  shipmentNumber          String?                @unique @map("shipment_number")
+  labelsAttachedAt        DateTime?              @map("labels_attached_at") @db.Timestamptz
+  labelsAttachedBy        String?                @map("labels_attached_by") @db.Uuid
+  // The packages as packed, against what IsleDash quoted. Packed weight
+  // counts for which vehicles can take it. Packed materially bigger or
+  // heavier than quoted holds the order until an admin approves it — the
+  // customer is never charged more on the quiet.
+  packedWeightLb          Decimal?               @map("packed_weight_lb") @db.Decimal(9, 2)
+  packagesExceedQuote     Boolean                @default(false) @map("packages_exceed_quote")
+  packageOverrideAt       DateTime?              @map("package_override_at") @db.Timestamptz
+  packageOverrideBy       String?                @map("package_override_by") @db.Uuid
+  packageOverrideReason   String?                @map("package_override_reason")
+  // The customer's delivery code (lib/deliveryCode.ts): given when the driver
+  // collects the packages, asked for at the door before the customer signs.
+  // The code itself isn't stored — it's worked out from a server secret and
+  // the version; resetting it moves the version on. Five wrong tries lock it.
+  deliveryCodeVersion     Int                    @default(0) @map("delivery_code_version")
+  deliveryCodeIssuedAt    DateTime?              @map("delivery_code_issued_at") @db.Timestamptz
+  deliveryCodeSentAt      DateTime?              @map("delivery_code_sent_at") @db.Timestamptz
+  deliveryCodeAttempts    Int                    @default(0) @map("delivery_code_attempts")
+  deliveryCodeLockedAt    DateTime?              @map("delivery_code_locked_at") @db.Timestamptz
+  deliveryCodeVerifiedAt  DateTime?              @map("delivery_code_verified_at") @db.Timestamptz
+  // Where and when the driver collects it (lib/pickups.ts). No location: the
+  // business's own address. A window in the future holds the offer to
+  // drivers until it opens (pickupOfferedAt records when it went out).
+  pickupLocationId        String?                @map("pickup_location_id") @db.Uuid
+  pickupWindowStart       DateTime?              @map("pickup_window_start") @db.Timestamptz
+  pickupWindowEnd         DateTime?              @map("pickup_window_end") @db.Timestamptz
+  pickupContactName       String?                @map("pickup_contact_name")
+  pickupContactPhone      String?                @map("pickup_contact_phone")
+  pickupNotes             String?                @map("pickup_notes")
+  pickupOfferedAt         DateTime?              @map("pickup_offered_at") @db.Timestamptz
+  // The business's own courier this went with (CourierProvider), if any.
+  courierProviderId       String?                @map("courier_provider_id") @db.Uuid
+  // Failed deliveries (lib/settlement.ts): how many times the driver tried,
+  // and how the money was settled once the package came back — the vendor
+  // approves paying the driver, or disputes it for an admin to decide.
+  deliveryAttempts        Int                    @default(0) @map("delivery_attempts")
+  // A paid IsleDash return pickup (modules/settlement): this order is the
+  // trip back, from the customer to the business, for that order. Its only
+  // charge is the delivery; the driver collects with the customer's code.
+  returnOfOrderId         String?                @map("return_of_order_id") @db.Uuid
+  failedSettlement        FailedSettlement?      @map("failed_settlement")
+  failedSettlementNote    String?                @map("failed_settlement_note")
+  failedSettledAt         DateTime?              @map("failed_settled_at") @db.Timestamptz
+  failedSettledBy         String?                @map("failed_settled_by") @db.Uuid
   status                  OrderStatus            @default(AWAITING_PAYMENT)
   deliveryAddress         String                 @map("delivery_address")
   proofOfDeliveryImageUrl String?                @map("proof_of_delivery_image_url")
@@ -1014,26 +1128,36 @@ model Order {
   checkoutPaymentId       String?                @map("checkout_payment_id") @db.Uuid
   createdAt               DateTime               @default(now()) @map("created_at") @db.Timestamptz
 
-  customer       User                 @relation("OrderCustomer", fields: [customerId], references: [id])
-  driver         User?                @relation("OrderDriver", fields: [driverId], references: [id])
-  resellerStore  ResellerStore?       @relation(fields: [resellerStoreId], references: [id])
-  warehouse      Warehouse?           @relation(fields: [warehouseId], references: [id])
-  shop           Shop?                @relation(fields: [shopId], references: [id])
-  storeListing   StoreListing?        @relation(fields: [storeListingId], references: [id])
-  shopProduct    ShopProduct?         @relation(fields: [shopProductId], references: [id])
-  ledgerTxns     LedgerTransaction[]
-  items          OrderItem[]
+  customer        User                 @relation("OrderCustomer", fields: [customerId], references: [id])
+  driver          User?                @relation("OrderDriver", fields: [driverId], references: [id])
+  resellerStore   ResellerStore?       @relation(fields: [resellerStoreId], references: [id])
+  warehouse       Warehouse?           @relation(fields: [warehouseId], references: [id])
+  shop            Shop?                @relation(fields: [shopId], references: [id])
+  storeListing    StoreListing?        @relation(fields: [storeListingId], references: [id])
+  shopProduct     ShopProduct?         @relation(fields: [shopProductId], references: [id])
+  ledgerTxns      LedgerTransaction[]
+  items           OrderItem[]
   // One per item the customer has rated (see ProductRating).
-  ratings        ProductRating[]
+  ratings         ProductRating[]
   // At most one — same one-row-per-order reasoning as rating above (the
   // orderId unique constraint on Refund makes this a true 1:1).
-  refund         Refund?
-  trackingEvents OrderTrackingEvent[]
-  paymentEvents  PaymentEvent[]
+  refund          Refund?
+  trackingEvents  OrderTrackingEvent[]
+  messages        OrderMessage[]
+  paymentEvents   PaymentEvent[]
+  packages        OrderPackage[]
+  packageScans    PackageScanEvent[]
+  deliveryProof   DeliveryProof?
+  returnRequest   ReturnRequest?
+  returnOf        Order?               @relation("ReturnTrip", fields: [returnOfOrderId], references: [id], onDelete: SetNull)
+  returnTrips     Order[]              @relation("ReturnTrip")
+  pickupLocation  PickupLocation?      @relation(fields: [pickupLocationId], references: [id], onDelete: SetNull)
+  courierProvider CourierProvider?     @relation(fields: [courierProviderId], references: [id], onDelete: SetNull)
 
   checkoutPayment CheckoutPayment? @relation(fields: [checkoutPaymentId], references: [id], onDelete: SetNull)
 
   @@index([checkoutGroupId])
+  @@index([returnOfOrderId])
   @@index([checkoutPaymentId])
   @@index([wipayTransactionId])
   @@map("orders")
@@ -1609,4 +1733,345 @@ model IsleDashVehicleLimit {
   updatedAt    DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
 
   @@map("isledash_vehicle_limits")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// SHIPMENT PACKAGES (lib/packages.ts)
+// Every box in an order, with its own tracking number (the order's shipment
+// number plus its place: ISD-00001258-02), label and status. A label's QR
+// carries only an unguessable code, worked out from a server secret and the
+// label's version, so the same label can be printed again; the server keeps
+// its hash to look it up. Replacing a label bumps the version: a new code,
+// and the old one stops scanning.
+// ─────────────────────────────────────────────────────────────────────────
+
+enum PackageStatus {
+  PREPARING
+  LABEL_GENERATED
+  READY_FOR_PICKUP
+  PICKUP_SCAN_VERIFIED
+  PICKED_UP
+  DELIVERY_SCAN_VERIFIED
+  DELIVERED
+  DELIVERY_FAILED
+  RETURNED
+  CANCELLED
+  // Reported missing, damaged or mislabelled; blocks pickup until resolved.
+  EXCEPTION
+}
+
+enum PackageExceptionReason {
+  MISSING
+  DAMAGED
+  WRONG_LABEL
+  REFUSED
+  WRONG_WEIGHT
+  WRONG_SIZE
+  OTHER
+}
+
+model OrderPackage {
+  id                 String                  @id @default(uuid()) @db.Uuid
+  orderId            String                  @map("order_id") @db.Uuid
+  // 1, 2, 3… within the order; never reused, so a tracking number never
+  // comes to mean a different box.
+  sequence           Int
+  trackingNumber     String                  @unique @map("tracking_number")
+  status             PackageStatus           @default(PREPARING)
+  packageType        PackageType?            @map("package_type")
+  weightLb           Decimal                 @map("weight_lb") @db.Decimal(9, 2)
+  lengthIn           Decimal?                @map("length_in") @db.Decimal(7, 2)
+  widthIn            Decimal?                @map("width_in") @db.Decimal(7, 2)
+  heightIn           Decimal?                @map("height_in") @db.Decimal(7, 2)
+  isFragile          Boolean                 @default(false) @map("is_fragile")
+  isPerishable       Boolean                 @default(false) @map("is_perishable")
+  needsRefrigeration Boolean                 @default(false) @map("needs_refrigeration")
+  handlingNote       String?                 @map("handling_note")
+  // What's in it, for the seller packing it — never printed on the label.
+  contents           String?
+  labelVersion       Int                     @default(0) @map("label_version")
+  labelCodeHash      String?                 @unique @map("label_code_hash")
+  labelGeneratedAt   DateTime?               @map("label_generated_at") @db.Timestamptz
+  exceptionReason    PackageExceptionReason? @map("exception_reason")
+  exceptionNote      String?                 @map("exception_note")
+  exceptionAt        DateTime?               @map("exception_at") @db.Timestamptz
+  cancelledReason    String?                 @map("cancelled_reason")
+  pickedUpAt         DateTime?               @map("picked_up_at") @db.Timestamptz
+  deliveredAt        DateTime?               @map("delivered_at") @db.Timestamptz
+  createdAt          DateTime                @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime                @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  order Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  scans PackageScanEvent[]
+
+  @@unique([orderId, sequence])
+  @@map("order_packages")
+}
+
+enum PackageScanType {
+  PICKUP
+  DELIVERY
+}
+
+enum PackageScanResult {
+  ACCEPTED
+  // The same package scanned again for the same step: nothing changes.
+  DUPLICATE
+  REJECTED
+}
+
+// Every scan, accepted or not. clientEventId lets a phone retry a scan
+// without it counting twice.
+model PackageScanEvent {
+  id              String            @id @default(uuid()) @db.Uuid
+  packageId       String?           @map("package_id") @db.Uuid
+  orderId         String?           @map("order_id") @db.Uuid
+  actorId         String            @map("actor_id") @db.Uuid
+  scanType        PackageScanType?  @map("scan_type")
+  result          PackageScanResult
+  reason          String?
+  clientEventId   String?           @map("client_event_id")
+  latitude        Decimal?          @db.Decimal(9, 6)
+  longitude       Decimal?          @db.Decimal(9, 6)
+  clientScannedAt DateTime?         @map("client_scanned_at") @db.Timestamptz
+  createdAt       DateTime          @default(now()) @map("created_at") @db.Timestamptz
+
+  package OrderPackage? @relation(fields: [packageId], references: [id], onDelete: SetNull)
+  order   Order?        @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  actor   User          @relation("PackageScanActor", fields: [actorId], references: [id])
+
+  @@unique([actorId, clientEventId])
+  @@index([packageId, createdAt])
+  @@index([orderId, createdAt])
+  @@map("package_scan_events")
+}
+
+// Proof of delivery (lib/deliveryCode.ts, modules/packages): the customer's
+// code was checked and the recipient signed once for every package. The
+// signature is kept here, never at a public URL; only the customer, the
+// seller and admins can see it. Written once, never changed.
+model DeliveryProof {
+  id                 String   @id @default(uuid()) @db.Uuid
+  orderId            String   @unique @map("order_id") @db.Uuid
+  // POD-ISD-00001258: on the receipt.
+  receiptNumber      String   @unique @map("receipt_number")
+  driverId           String   @map("driver_id") @db.Uuid
+  recipientName      String   @map("recipient_name")
+  // False: someone else took it, with the customer's code.
+  receivedByCustomer Boolean  @map("received_by_customer")
+  codeVerified       Boolean  @map("code_verified")
+  packageCount       Int      @map("package_count")
+  statementVersion   String   @map("statement_version")
+  statement          String
+  signaturePng       Bytes    @map("signature_png")
+  // The same signature image can't be used for two deliveries.
+  signatureSha256    String   @unique @map("signature_sha256")
+  signaturePoints    Int      @map("signature_points")
+  latitude           Decimal? @db.Decimal(9, 6)
+  longitude          Decimal? @db.Decimal(9, 6)
+  signedAt           DateTime @default(now()) @map("signed_at") @db.Timestamptz
+
+  order  Order @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  driver User  @relation("DeliveryProofDriver", fields: [driverId], references: [id])
+
+  @@map("delivery_proofs")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// SELLER LOGISTICS (modules/logistics)
+// Each belongs to exactly one shop or warehouse (enforced in the service).
+// ─────────────────────────────────────────────────────────────────────────
+
+// Where drivers collect from. A business with none uses its own address.
+model PickupLocation {
+  id           String   @id @default(uuid()) @db.Uuid
+  shopId       String?  @map("shop_id") @db.Uuid
+  warehouseId  String?  @map("warehouse_id") @db.Uuid
+  name         String
+  contactName  String?  @map("contact_name")
+  phoneNumber  String?  @map("phone_number")
+  addressLine  String   @map("address_line")
+  community    String?
+  town         String?
+  parish       String
+  landmark     String?
+  latitude     Decimal? @db.Decimal(9, 6)
+  longitude    Decimal? @db.Decimal(9, 6)
+  openingHours String?  @map("opening_hours")
+  instructions String?
+  isDefault    Boolean  @default(false) @map("is_default")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  shop           Shop?           @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  warehouse      Warehouse?      @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  shopProducts   ShopProduct[]
+  masterProducts MasterProduct[]
+  orders         Order[]
+
+  @@index([shopId])
+  @@index([warehouseId])
+  @@map("pickup_locations")
+}
+
+// A box a business uses again and again; picking it fills in a package.
+model PackagingTemplate {
+  id            String      @id @default(uuid()) @db.Uuid
+  shopId        String?     @map("shop_id") @db.Uuid
+  warehouseId   String?     @map("warehouse_id") @db.Uuid
+  name          String
+  packageType   PackageType @map("package_type")
+  emptyWeightLb Decimal     @map("empty_weight_lb") @db.Decimal(7, 2)
+  lengthIn      Decimal     @map("length_in") @db.Decimal(7, 2)
+  widthIn       Decimal     @map("width_in") @db.Decimal(7, 2)
+  heightIn      Decimal     @map("height_in") @db.Decimal(7, 2)
+  innerLengthIn Decimal?    @map("inner_length_in") @db.Decimal(7, 2)
+  innerWidthIn  Decimal?    @map("inner_width_in") @db.Decimal(7, 2)
+  innerHeightIn Decimal?    @map("inner_height_in") @db.Decimal(7, 2)
+  maxWeightLb   Decimal?    @map("max_weight_lb") @db.Decimal(9, 2)
+  maxItems      Int?        @map("max_items")
+  categories    String[]    @default([])
+  handlingNote  String?     @map("handling_note")
+  isActive      Boolean     @default(true) @map("is_active")
+  createdAt     DateTime    @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  shop      Shop?      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  warehouse Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+
+  @@index([shopId])
+  @@index([warehouseId])
+  @@map("packaging_templates")
+}
+
+enum CourierRateMethod {
+  FIXED
+  WEIGHT
+  DISTANCE
+  PARISH
+  // Quoted by the courier each time; nothing to work out here.
+  CUSTOM
+}
+
+// An outside courier a business uses for its own deliveries. No courier API
+// is assumed: this keeps their details, how they charge, and a tracking
+// link pattern ("{tracking}" is replaced by the tracking number).
+model CourierProvider {
+  id                  String            @id @default(uuid()) @db.Uuid
+  shopId              String?           @map("shop_id") @db.Uuid
+  warehouseId         String?           @map("warehouse_id") @db.Uuid
+  companyName         String            @map("company_name")
+  contactName         String?           @map("contact_name")
+  phoneNumber         String?           @map("phone_number")
+  email               String?
+  website             String?
+  trackingUrlTemplate String?           @map("tracking_url_template")
+  rateMethod          CourierRateMethod @default(FIXED) @map("rate_method")
+  fixedFeeJmd         Decimal?          @map("fixed_fee_jmd") @db.Decimal(12, 2)
+  includedWeightLb    Decimal?          @map("included_weight_lb") @db.Decimal(9, 2)
+  perLbJmd            Decimal?          @map("per_lb_jmd") @db.Decimal(12, 2)
+  perKmJmd            Decimal?          @map("per_km_jmd") @db.Decimal(12, 2)
+  // { "Kingston": 800, "St. Ann": 1500 } for PARISH.
+  parishFees          Json?             @map("parish_fees")
+  parishes            String[]          @default([])
+  maxWeightLb         Decimal?          @map("max_weight_lb") @db.Decimal(9, 2)
+  maxLengthIn         Decimal?          @map("max_length_in") @db.Decimal(7, 2)
+  deliveryTime        String?           @map("delivery_time")
+  instructions        String?
+  isActive            Boolean           @default(true) @map("is_active")
+  isDefault           Boolean           @default(false) @map("is_default")
+  createdAt           DateTime          @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt           DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  shop      Shop?      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  warehouse Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  orders    Order[]
+
+  @@index([shopId])
+  @@index([warehouseId])
+  @@map("courier_providers")
+}
+
+enum FailedSettlement {
+  // The package is back; the vendor hasn't decided yet.
+  PENDING_VENDOR
+  // The vendor says the driver shouldn't be paid: an admin decides.
+  DISPUTED
+  // The driver was paid and the customer refunded the item cost.
+  DRIVER_PAID
+  // An admin ruled against paying the driver: everything was refunded.
+  REFUNDED_IN_FULL
+}
+
+enum ReturnReason {
+  DAMAGED
+  WRONG_ITEM
+  NOT_AS_DESCRIBED
+  CHANGED_MIND
+  OTHER
+}
+
+enum ReturnMethod {
+  // The customer brings it back to the business.
+  DROP_OFF
+  // The customer pays for an IsleDash driver to collect it (a return-trip order).
+  ISLEDASH_PICKUP
+}
+
+enum ReturnStatus {
+  REQUESTED
+  APPROVED
+  DECLINED
+  // The business has it back; the customer was refunded the item cost.
+  RECEIVED
+  CANCELLED
+}
+
+// A customer asking to send a delivered order back (lib/settlement.ts),
+// within RETURN_WINDOW_DAYS. The business approves or declines it; once
+// the item is back, the customer gets the item cost back — never the
+// delivery cost.
+model ReturnRequest {
+  id            String       @id @default(uuid()) @db.Uuid
+  orderId       String       @unique @map("order_id") @db.Uuid
+  customerId    String       @map("customer_id") @db.Uuid
+  reason        ReturnReason
+  note          String?
+  method        ReturnMethod @default(DROP_OFF)
+  status        ReturnStatus @default(REQUESTED)
+  declineReason String?      @map("decline_reason")
+  decidedAt     DateTime?    @map("decided_at") @db.Timestamptz
+  decidedBy     String?      @map("decided_by") @db.Uuid
+  receivedAt    DateTime?    @map("received_at") @db.Timestamptz
+  refundJmd     Decimal?     @map("refund_jmd") @db.Decimal(12, 2)
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  order    Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  customer User  @relation("ReturnRequestCustomer", fields: [customerId], references: [id])
+
+  @@index([status])
+  @@map("return_requests")
+}
+
+// Events the IsleDash app recorded while offline and sent later
+// (modules/driverApi, POST /api/driver/deliveries/sync). The phone's own
+// event id makes a re-sent event count once; the result is what the app
+// was told the first time.
+model DriverSyncEvent {
+  id            String   @id @default(uuid()) @db.Uuid
+  actorId       String   @map("actor_id") @db.Uuid
+  clientEventId String   @map("client_event_id")
+  type          String
+  orderId       String?  @map("order_id") @db.Uuid
+  result        String
+  error         String?
+  occurredAt    DateTime @map("occurred_at") @db.Timestamptz
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  actor User @relation("DriverSyncActor", fields: [actorId], references: [id])
+
+  @@unique([actorId, clientEventId])
+  @@map("driver_sync_events")
 }

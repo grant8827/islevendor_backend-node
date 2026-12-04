@@ -7,6 +7,7 @@ import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { HttpError } from '../../middleware/errorHandler.js';
 import { imageUrlSchema } from '../../lib/validation.js';
 import { productShippingSchema } from '../../lib/productShipping.js';
+import { assertLocationOf } from '../../lib/logistics.js';
 import { FREE_SHIPPING_POLICY_VERSION, freeShippingProductData, productFreeShippingSchema } from '../../lib/freeShipping.js';
 import { recordAuditEvent } from '../../lib/audit.js';
 import { createWithGeneratedSku } from '../../lib/sku.js';
@@ -148,6 +149,7 @@ warehouseRouter.post('/products', requireAuth, requireRole(UserRole.WAREHOUSE, U
     // implied by whichever warehouse happens to be selected in the
     // dashboard's switcher — see warehouse/ProductsPanel.jsx.
     const { warehouse, access } = await assertWarehouseAccess(input.warehouseId, req.user!);
+    await assertLocationOf(input.pickupLocationId, { warehouseId: warehouse.id });
     assertApprovedSeller(warehouse, 'warehouse');
     // Free shipping commits the warehouse's money: owner and admins only.
     if (input.offersFreeShipping && access === 'STAFF') throw new HttpError(403, 'Only a warehouse admin can offer free shipping');
@@ -175,6 +177,7 @@ warehouseRouter.post('/products', requireAuth, requireRole(UserRole.WAREHOUSE, U
           isFragile: input.isFragile ?? false,
           isPerishable: input.isPerishable ?? false,
           needsRefrigeration: input.needsRefrigeration ?? false,
+          pickupLocationId: input.pickupLocationId ?? null,
           ...free.data,
           imageUrl: input.images[0],
           images: input.images,
@@ -218,6 +221,7 @@ warehouseRouter.patch('/products/:id', requireAuth, requireRole(UserRole.WAREHOU
   try {
     const { images, offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion, ...rest } = updateProductSchema.parse(req.body);
     const product = await assertProductAccess(String(req.params.id), req.user!);
+    await assertLocationOf(rest.pickupLocationId, { warehouseId: product.warehouseId });
     if (offersFreeShipping && !product.offersFreeShipping) {
       // Free shipping commits the warehouse's money: owner and admins only.
       await assertWarehouseAccess(product.warehouseId, req.user!, { adminOnly: true });
@@ -597,6 +601,8 @@ warehouseRouter.get('/:warehouseId/orders', requireAuth, requireRole(UserRole.WA
     const orders = await prisma.order.findMany({
       where: {
         warehouseId: String(req.params.warehouseId),
+        // Return pickups aren't orders to pack; they show under Returns.
+        returnOfOrderId: null,
         ...(status ? { status: status as 'PACKING' | 'READY_FOR_PICKUP' | 'PICKED_UP' | 'DELIVERED' } : {}),
       },
       include: {

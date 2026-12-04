@@ -15,6 +15,7 @@ import {
   startServer,
   type TestServer,
   type TestUser,
+  prepareLabels,
 } from './helpers.js';
 import { env } from '../src/env.js';
 
@@ -190,6 +191,7 @@ describe('admin approval gates', () => {
       `;
 
       const order = await createOrder({ customerId: customer.id, shopId: shop.shopId, status: 'PACKING' });
+      await prepareLabels(server, shop.owner.token, order.id);
       const res = await post(`/dispatch/orders/${order.id}/ready`, shop.owner);
       assert.equal(res.status, 200);
       assert.deepEqual(res.body.offeredTo, [accepted.id]);
@@ -198,6 +200,7 @@ describe('admin approval gates', () => {
     it('reports when none of the business’s drivers are available', async () => {
       const shop = await shopWithProduct('APPROVED');
       const order = await createOrder({ customerId: customer.id, shopId: shop.shopId, status: 'PACKING' });
+      await prepareLabels(server, shop.owner.token, order.id);
       const res = await post(`/dispatch/orders/${order.id}/ready`, shop.owner);
       assert.equal(res.body.dispatched, false);
       assert.match(res.body.reason, /accepted drivers/);

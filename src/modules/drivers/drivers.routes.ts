@@ -97,6 +97,14 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
       resellerStore: { select: { storeName: true } },
       shop: { select: { shopName: true, addressLine: true, pickupAddress: true, parish: true } },
       warehouse: { select: { name: true, addressLine: true, parish: true } },
+      pickupLocation: true,
+      returnOf: { select: { deliveryAddress: true, deliveryParish: true, items: { select: { title: true } } } },
+      // Each box to scan at pickup and at the door (lib/packages.ts).
+      packages: {
+        where: { status: { not: 'CANCELLED' } },
+        orderBy: { sequence: 'asc' },
+        select: { id: true, sequence: true, trackingNumber: true, status: true, weightLb: true, isFragile: true, isPerishable: true, needsRefrigeration: true, handlingNote: true, exceptionReason: true },
+      },
     } as const;
 
     const [inProgress, delivered] = await Promise.all([
@@ -118,7 +126,7 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
       id: o.id,
       // READY_FOR_PICKUP: go to the seller and scan the label; PICKED_UP: on the way.
       status: o.status,
-      itemTitle: summarizeItems(o.items),
+      itemTitle: o.returnOf ? `Return: ${summarizeItems(o.returnOf.items)}` : summarizeItems(o.items),
       itemImageUrl: o.items[0]?.imageUrl ?? null,
       items: o.items.map(toItemView),
       sellerName: o.resellerStore?.storeName ?? o.shop?.shopName ?? null,
@@ -134,14 +142,41 @@ driversRouter.get('/me/deliveries', requireAuth, requireRole(UserRole.DRIVER, Us
       needsRefrigeration: o.needsRefrigeration,
       deliveryFailureReason: o.deliveryFailureReason,
       deliveryFailureNote: o.deliveryFailureNote,
+      shipmentNumber: o.shipmentNumber,
+      packages: o.packages.map((p) => ({ ...p, weightLb: Number(p.weightLb) })),
       createdAt: o.createdAt,
       deliveredAt: o.deliveredAt,
       proofOfDeliveryImageUrl: o.proofOfDeliveryImageUrl,
       proofOfDeliveryType: o.proofOfDeliveryType,
       proofOfDeliveryCheck: o.proofOfDeliveryCheck,
       // Where to collect it.
-      pickupFrom: o.shop ? o.shop.shopName : (o.warehouse?.name ?? null),
-      pickupAddress: o.shop ? `${o.shop.pickupAddress || o.shop.addressLine}, ${o.shop.parish}` : o.warehouse ? `${o.warehouse.addressLine}, ${o.warehouse.parish}` : null,
+      // A return pickup (lib/returnTrips.ts): collected from the customer,
+      // taken to the business.
+      isReturnTrip: Boolean(o.returnOfOrderId),
+      pickupFrom: o.returnOfOrderId ? `${o.customer.fullName} (return)` : o.shop ? o.shop.shopName : (o.warehouse?.name ?? null),
+      // The pickup location the seller chose (lib/logistics.ts), else its own address.
+      pickupAddress: o.returnOf
+        ? `${o.returnOf.deliveryAddress}${o.returnOf.deliveryParish ? `, ${o.returnOf.deliveryParish}` : ''}`
+        : o.pickupLocation
+        ? `${o.pickupLocation.name} — ${[o.pickupLocation.addressLine, o.pickupLocation.community, o.pickupLocation.town].filter(Boolean).join(', ')}, ${o.pickupLocation.parish}`
+        : o.shop
+          ? `${o.shop.pickupAddress || o.shop.addressLine}, ${o.shop.parish}`
+          : o.warehouse
+            ? `${o.warehouse.addressLine}, ${o.warehouse.parish}`
+            : null,
+      pickupLocation: o.pickupLocation && {
+        latitude: o.pickupLocation.latitude === null ? null : Number(o.pickupLocation.latitude),
+        longitude: o.pickupLocation.longitude === null ? null : Number(o.pickupLocation.longitude),
+        landmark: o.pickupLocation.landmark,
+        openingHours: o.pickupLocation.openingHours,
+        instructions: o.pickupLocation.instructions,
+      },
+      pickupWindowStart: o.pickupWindowStart,
+      pickupWindowEnd: o.pickupWindowEnd,
+      pickupContact: o.pickupContactName || o.pickupContactPhone || o.pickupLocation?.contactName || o.pickupLocation?.phoneNumber
+        ? { name: o.pickupContactName ?? o.pickupLocation?.contactName ?? null, phone: o.pickupContactPhone ?? o.pickupLocation?.phoneNumber ?? null }
+        : null,
+      pickupNotes: o.pickupNotes,
     });
 
     res.json({ inProgress: inProgress.map(normalize), delivered: delivered.map(normalize) });

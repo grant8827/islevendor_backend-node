@@ -15,9 +15,10 @@ export async function isEligibleDriver(user: AuthTokenPayload): Promise<boolean>
   if (user.role !== UserRole.DRIVER) return false;
   const profile = await prisma.driverProfile.findUnique({
     where: { userId: user.sub },
-    select: { isKycApproved: true, applicantStatus: true },
+    select: { isKycApproved: true, applicantStatus: true, suspendedAt: true },
   });
-  return !!profile && profile.isKycApproved && profile.applicantStatus !== 'REJECTED';
+  // Suspended by IsleVendor: no jobs until an admin reactivates them.
+  return !!profile && profile.isKycApproved && profile.applicantStatus !== 'REJECTED' && !profile.suspendedAt;
 }
 
 /**

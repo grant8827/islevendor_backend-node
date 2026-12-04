@@ -67,6 +67,8 @@ export function toOrderDto(order: Order, access: OrderAccess) {
     deliveryLocation: pinOf(order),
     deliveredAt: order.deliveredAt,
     createdAt: order.createdAt,
+    // Its packages' tracking numbers come from GET /dispatch/orders/:id/packages.
+    shipmentNumber: order.shipmentNumber,
   };
 
   switch (access) {

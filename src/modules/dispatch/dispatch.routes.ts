@@ -23,6 +23,19 @@ import { userRoom } from '../../lib/sessions.js';
 import { recordAuditEvent } from '../../lib/audit.js';
 import { summarizeItems } from '../../lib/orderItems.js';
 import type { Order } from '@prisma/client';
+import { assertAll, movePackages } from '../../lib/packages.js';
+import {
+  assertLocationOf,
+  courierQuote,
+  orderOwner,
+  ownerWhere,
+  pickupPointOf,
+  pickupScheduleSchema,
+  scheduleData,
+  suggestedPickupLocation,
+  trackingUrlFor,
+  waitsForWindow,
+} from '../../lib/logistics.js';
 
 export const dispatchRouter = Router();
 // Cap on how many online drivers get the broadcast — a genuine fan-out to
@@ -37,7 +50,7 @@ const READY_NOTES = {
 } as const;
 
 /** Loads an order and confirms `user` is the shop/warehouse that packs it. */
-async function loadOrderForSeller(orderId: string, user: AuthTokenPayload) {
+export async function loadOrderForSeller(orderId: string, user: AuthTokenPayload) {
   const existing = await prisma.order.findUnique({
     where: { id: orderId },
     include: { shop: true },
@@ -70,13 +83,37 @@ async function loadOrderForSeller(orderId: string, user: AuthTokenPayload) {
 dispatchRouter.post('/orders/:id/ready', requireAuth, requireRole(UserRole.WAREHOUSE, UserRole.STORE, UserRole.ADMIN), async (req, res, next) => {
   try {
     const existing = await loadOrderForSeller(String(req.params.id), req.user!);
+    // Where and when the driver collects it (lib/logistics.ts): now, or in
+    // a window. Optional; without it, now, from the usual place.
+    const schedule = pickupScheduleSchema.parse(req.body ?? {});
+    await assertLocationOf(schedule.pickupLocationId, orderOwner(existing));
+    const pickupLocationId = schedule.pickupLocationId !== undefined ? schedule.pickupLocationId : (existing.pickupLocationId ?? (await suggestedPickupLocation(existing)));
+    const packages = await prisma.orderPackage.findMany({ where: { orderId: existing.id } });
+
+    // IsleDash: every package needs its label printed and attached first
+    // (lib/packages.ts), and packages bigger than the quote an admin's OK.
+    if (existing.deliveryMethod === 'ISLEDASH' && existing.status === 'PACKING') {
+      if (packages.length === 0) throw new HttpError(409, 'Set up this order’s packages and print their labels first');
+      assertAll(packages, ['LABEL_GENERATED', 'READY_FOR_PICKUP'], 'Print the labels for every package first — still to print or fix');
+      if (!existing.labelsAttachedAt) throw new HttpError(409, 'Confirm the labels are attached to the packages first');
+      if (existing.packagesExceedQuote && !existing.packageOverrideAt) {
+        throw new HttpError(409, 'The packages are bigger or heavier than the delivery was priced for — IsleVendor has to approve that before pickup');
+      }
+    }
 
     // PACKING -> READY_FOR_PICKUP, once: a repeated press (or an order that
     // isn't paid for yet, or was refunded) changes nothing.
     const moved = await prisma.$transaction(async (tx) => {
-      const result = await tx.order.updateMany({ where: { id: existing.id, status: 'PACKING' }, data: { status: 'READY_FOR_PICKUP' } });
+      const result = await tx.order.updateMany({
+        where: { id: existing.id, status: 'PACKING' },
+        data: { status: 'READY_FOR_PICKUP', pickupLocationId, pickupOfferedAt: null, ...scheduleData(schedule) },
+      });
       if (result.count === 0) return false;
-      await logTrackingEvent(tx, existing.id, 'READY_FOR_PICKUP', { note: READY_NOTES[existing.deliveryMethod] });
+      await movePackages(tx, existing.id, ['LABEL_GENERATED'], 'READY_FOR_PICKUP');
+      const count = packages.filter((p) => p.status !== 'CANCELLED').length;
+      const boxes = count > 1 ? ` — ${count} packages` : '';
+      const when = schedule.when === 'SCHEDULED' ? ` — pickup ${windowText(schedule.windowStart!, schedule.windowEnd!)}` : '';
+      await logTrackingEvent(tx, existing.id, 'READY_FOR_PICKUP', { note: `${READY_NOTES[existing.deliveryMethod]}${boxes}${when}` });
       return true;
     });
     if (!moved) {
@@ -91,24 +128,39 @@ dispatchRouter.post('/orders/:id/ready', requireAuth, requireRole(UserRole.WAREH
       return res.json({ order, dispatched: false, reason: READY_NOTES[order.deliveryMethod] });
     }
 
-    // Pickup point is the shop's location for a STORE order, the
-    // warehouse's for an AFFILIATE order — never both. Only drivers whose
-    // vehicle can carry it (lib/vehicleCapacity.ts).
-    const driverIds = await driversForJob(sellerOf(order), needsOfOrder(order), MAX_DRIVERS_OFFERED);
-    if (driverIds.length === 0) {
-      return res.json({
-        order,
-        dispatched: false,
-        reason: 'None of your accepted drivers who can carry this are online within 10km — it stays on the IsleDash job board for them',
-      });
+    // A pickup scheduled for later waits for its window (lib/pickupScheduler.ts).
+    if (waitsForWindow(order)) {
+      return res.json({ order, dispatched: false, reason: `Scheduled — offered to your drivers when the pickup window opens (${windowText(order.pickupWindowStart!, order.pickupWindowEnd!)})` });
     }
-
-    await offerJobToDrivers(getSocketServer(), order.id, driverIds, { express: order.isExpress });
-    res.json({ order, dispatched: true, offeredTo: driverIds });
+    res.json({ order, ...(await offerReadyOrder(order)) });
   } catch (err) {
     next(err);
   }
 });
+
+/** "Tue 2 Dec, 2:00–4:00 pm", in Jamaica time. */
+export function windowText(start: Date, end: Date) {
+  const day = start.toLocaleDateString('en-JM', { timeZone: 'America/Jamaica', weekday: 'short', day: 'numeric', month: 'short' });
+  const time = (d: Date) => d.toLocaleTimeString('en-JM', { timeZone: 'America/Jamaica', hour: 'numeric', minute: '2-digit' });
+  return `${day}, ${time(start)}–${time(end)}`;
+}
+
+/**
+ * Offers a ready IsleDash order to the business's accepted drivers near its
+ * pickup point whose vehicle can carry it, and records when it went out.
+ * Unassigned orders also stay on the job board either way.
+ */
+export async function offerReadyOrder(order: Order): Promise<{ dispatched: boolean; offeredTo?: string[]; reason?: string }> {
+  await prisma.order.update({ where: { id: order.id }, data: { pickupOfferedAt: new Date() } });
+  const point = await pickupPointOf(order);
+  const at = point?.latitude != null && point.longitude != null ? { latitude: point.latitude, longitude: point.longitude } : null;
+  const driverIds = await driversForJob(sellerOf(order), needsOfOrder(order), MAX_DRIVERS_OFFERED, at);
+  if (driverIds.length === 0) {
+    return { dispatched: false, reason: 'None of your accepted drivers who can carry this are online within 10km — it stays on the IsleDash job board for them' };
+  }
+  await offerJobToDrivers(getSocketServer(), order.id, driverIds, { express: order.isExpress });
+  return { dispatched: true, offeredTo: driverIds };
+}
 
 const deliveredSchema = z.object({
   proofOfDeliveryImageUrl: z.string().min(1, 'proofOfDeliveryImageUrl is required').max(500),
@@ -131,6 +183,13 @@ dispatchRouter.post('/orders/:id/delivered', requireAuth, requireRole(UserRole.D
     if (order.driverId !== req.user!.sub) throw new HttpError(403, 'You are not assigned to this order');
     if (order.status !== 'PICKED_UP') {
       throw new HttpError(409, `This order can't be marked delivered (status: ${order.status.replaceAll('_', ' ')}) — scan the label when you collect it first`);
+    }
+    // Every package scanned at the door (lib/packages.ts). Older orders have none.
+    if (order.returnOfOrderId) throw new HttpError(409, 'The business confirms a return when it’s back with them');
+    // Orders with packages finish with the customer's code and a signature
+    // (POST /dispatch/orders/:id/complete-delivery); older ones with a photo.
+    if (await prisma.orderPackage.count({ where: { orderId: order.id } })) {
+      throw new HttpError(409, 'Ask the customer for their delivery code, then have them sign');
     }
 
     // backend-fastapi looks for the person or ID the photo should show. It
@@ -224,6 +283,9 @@ dispatchRouter.post('/orders/:id/pickup-token', requireAuth, requireRole(UserRol
     if (order.deliveryMethod !== 'ISLEDASH') {
       throw new HttpError(409, 'This order isn’t going out with IsleDash, so it has no driver pickup code');
     }
+    if (await prisma.orderPackage.count({ where: { orderId: order.id } })) {
+      throw new HttpError(409, 'This order’s packages each have their own label — print those from Packages');
+    }
     res.status(201).json(await issuePickupToken(order.id));
   } catch (err) {
     next(err);
@@ -261,6 +323,10 @@ dispatchRouter.post('/orders/:id/scan-pickup', requireAuth, requireRole(UserRole
     }
 
     const order = /^[0-9a-f-]{36}$/i.test(orderId) ? await prisma.order.findUnique({ where: { id: orderId } }) : null;
+    // An order set up with packages is collected package by package (POST /dispatch/scan).
+    if (order && (await prisma.orderPackage.count({ where: { orderId } }))) {
+      throw new HttpError(409, 'Scan each package’s own label to pick this order up');
+    }
     const alreadyPickedUp = order?.status === 'PICKED_UP' && order.driverId === driverId;
 
     if (!alreadyPickedUp) {
@@ -340,6 +406,7 @@ dispatchRouter.post('/orders/:id/complete', requireAuth, requireRole(UserRole.WA
       if (done.count === 0) {
         throw new HttpError(409, `This order can't be completed (status: ${existing.status.replaceAll('_', ' ')}) — mark it ready first`);
       }
+      await movePackages(tx, existing.id, ['PREPARING', 'LABEL_GENERATED', 'READY_FOR_PICKUP'], 'DELIVERED', { deliveredAt: new Date() });
       const what = existing.deliveryMethod === 'PICKUP' ? 'Collected by the customer' : 'Delivered by the seller';
       await logTrackingEvent(tx, existing.id, 'DELIVERED', { note: note ? `${what} — ${note}` : what, postedBy: req.user!.sub });
       await releaseEscrowForOrder(tx, existing.id);
@@ -353,10 +420,10 @@ dispatchRouter.post('/orders/:id/complete', requireAuth, requireRole(UserRole.WA
 
 // ── Slice 4: job board, assignment, progress, failed deliveries, returns ────
 
-const sellerOf = (order: Pick<Order, 'shopId' | 'warehouseId'>) => (order.shopId ? { shopId: order.shopId } : { warehouseId: order.warehouseId! });
+export const sellerOf = (order: Pick<Order, 'shopId' | 'warehouseId'>) => (order.shopId ? { shopId: order.shopId } : { warehouseId: order.warehouseId! });
 
 /** Live update to the seller's room and the customer — best-effort. */
-function notifyOrderUpdate(order: Pick<Order, 'id' | 'shopId' | 'warehouseId' | 'customerId'>, event: string, payload: Record<string, unknown>) {
+export function notifyOrderUpdate(order: Pick<Order, 'id' | 'shopId' | 'warehouseId' | 'customerId'>, event: string, payload: Record<string, unknown>) {
   try {
     const io = getSocketServer();
     io.to(order.shopId ? `shop_${order.shopId}` : `warehouse_${order.warehouseId}`).emit(event, { orderId: order.id, ...payload });
@@ -393,6 +460,8 @@ dispatchRouter.get('/jobs', requireAuth, requireRole(UserRole.DRIVER), async (re
         items: ITEMS_IN_ORDER,
         shop: { select: { shopName: true, addressLine: true, pickupAddress: true, parish: true } },
         warehouse: { select: { name: true, addressLine: true, parish: true } },
+        pickupLocation: true,
+        returnOf: { select: { deliveryAddress: true, deliveryParish: true, customer: { select: { fullName: true } }, items: { select: { title: true } } } },
       },
       orderBy: [{ isExpress: 'desc' }, { createdAt: 'asc' }],
       take: JOB_BOARD_LIMIT * 2,
@@ -404,10 +473,22 @@ dispatchRouter.get('/jobs', requireAuth, requireRole(UserRole.DRIVER), async (re
       jobs.push({
         id: o.id,
         isExpress: o.isExpress,
-        itemTitle: summarizeItems(o.items),
+        itemTitle: o.returnOf ? `Return: ${summarizeItems(o.returnOf.items)}` : summarizeItems(o.items),
         units: o.quantity,
-        pickupFrom: o.shop ? o.shop.shopName : (o.warehouse?.name ?? null),
-        pickupAddress: o.shop ? `${o.shop.pickupAddress || o.shop.addressLine}, ${o.shop.parish}` : o.warehouse ? `${o.warehouse.addressLine}, ${o.warehouse.parish}` : null,
+        isReturnTrip: Boolean(o.returnOf),
+        pickupFrom: o.returnOf ? `A return — ${o.returnOf.customer.fullName}` : o.shop ? o.shop.shopName : (o.warehouse?.name ?? null),
+        pickupAddress: o.returnOf
+          ? `${o.returnOf.deliveryAddress}${o.returnOf.deliveryParish ? `, ${o.returnOf.deliveryParish}` : ''} → back to ${o.shop?.shopName ?? o.warehouse?.name}`
+          : o.pickupLocation
+          ? `${o.pickupLocation.name} — ${[o.pickupLocation.addressLine, o.pickupLocation.town].filter(Boolean).join(', ')}, ${o.pickupLocation.parish}`
+          : o.shop
+            ? `${o.shop.pickupAddress || o.shop.addressLine}, ${o.shop.parish}`
+            : o.warehouse
+              ? `${o.warehouse.addressLine}, ${o.warehouse.parish}`
+              : null,
+        // A scheduled pickup: when to be there.
+        pickupWindowStart: o.pickupWindowStart,
+        pickupWindowEnd: o.pickupWindowEnd,
         // Where it's going, roughly: the exact address comes with the job.
         deliveryParish: o.deliveryParish,
         distanceKm: o.deliveryDistanceKm,
@@ -484,12 +565,15 @@ dispatchRouter.post('/orders/:id/assign', requireAuth, requireRole(UserRole.ADMI
   }
 });
 
-const PROGRESS = {
+export const PROGRESS = {
   EN_ROUTE_TO_PICKUP: { from: 'READY_FOR_PICKUP', note: 'Driver on the way to collect it' },
+  ARRIVED_AT_PICKUP: { from: 'READY_FOR_PICKUP', note: 'Driver at the pickup' },
   OUT_FOR_DELIVERY: { from: 'PICKED_UP', note: 'Out for delivery' },
   ARRIVING: { from: 'PICKED_UP', note: 'Driver arriving' },
+  ARRIVED_AT_CUSTOMER: { from: 'PICKED_UP', note: 'Driver at the door' },
 } as const;
-const progressSchema = z.object({ stage: z.enum(['EN_ROUTE_TO_PICKUP', 'OUT_FOR_DELIVERY', 'ARRIVING']) });
+export const PROGRESS_STAGES = ['EN_ROUTE_TO_PICKUP', 'ARRIVED_AT_PICKUP', 'OUT_FOR_DELIVERY', 'ARRIVING', 'ARRIVED_AT_CUSTOMER'] as const;
+const progressSchema = z.object({ stage: z.enum(PROGRESS_STAGES) });
 
 // The driver's progress between the statuses that move money: on the way to
 // the seller, out for delivery, arriving. Goes on the tracking timeline and
@@ -552,9 +636,10 @@ dispatchRouter.post('/orders/:id/failed', requireAuth, requireRole(UserRole.DRIV
     const updated = await prisma.$transaction(async (tx) => {
       const moved = await tx.order.updateMany({
         where: { id: order.id, status: from },
-        data: { status: 'DELIVERY_FAILED', deliveryFailureReason: reason, deliveryFailureNote: note || null, deliveryFailedAt: new Date() },
+        data: { status: 'DELIVERY_FAILED', deliveryFailureReason: reason, deliveryFailureNote: note || null, deliveryFailedAt: new Date(), deliveryAttempts: { increment: 1 } },
       });
       if (moved.count === 0) throw new HttpError(409, `This delivery can't be marked failed (status: ${order.status.replaceAll('_', ' ')})`);
+      await movePackages(tx, order.id, ['PICKED_UP', 'DELIVERY_SCAN_VERIFIED', 'READY_FOR_PICKUP', 'LABEL_GENERATED'], 'DELIVERY_FAILED');
       await logTrackingEvent(tx, order.id, 'DELIVERY_FAILED', { note: `Delivery failed: ${FAILURE_LABELS[reason]}${note ? ` — ${note}` : ''}`, postedBy: req.user!.sub });
       return tx.order.findUniqueOrThrow({ where: { id: order.id } });
     });
@@ -579,7 +664,12 @@ dispatchRouter.post('/orders/:id/returned', requireAuth, requireRole(UserRole.WA
     const { restock, note } = returnedSchema.parse(req.body ?? {});
     const existing = await loadOrderForSeller(String(req.params.id), req.user!);
     const updated = await prisma.$transaction(async (tx) => {
-      const moved = await tx.order.updateMany({ where: { id: existing.id, status: 'DELIVERY_FAILED' }, data: { status: 'RETURNED', returnedAt: new Date() } });
+      const moved = await tx.order.updateMany({
+        where: { id: existing.id, status: 'DELIVERY_FAILED' },
+        // IsleDash: the vendor now settles the driver's pay (lib/settlement routes).
+        data: { status: 'RETURNED', returnedAt: new Date(), ...(existing.deliveryMethod === 'ISLEDASH' && existing.driverId && { failedSettlement: 'PENDING_VENDOR' }) },
+      });
+      if (moved.count) await movePackages(tx, existing.id, ['DELIVERY_FAILED'], 'RETURNED');
       if (moved.count === 0) throw new HttpError(409, `Only a failed delivery can be marked returned (status: ${existing.status.replaceAll('_', ' ')})`);
       if (restock) {
         const items = await tx.orderItem.findMany({ where: { orderId: existing.id }, include: { storeListing: { select: { masterProductId: true } } } });
@@ -611,6 +701,9 @@ const courierSchema = z.object({
     .nullish(),
   // What the business paid the courier, for its shipping report.
   courierCostJmd: z.number().min(0).max(1_000_000).nullish(),
+  // One of the business's saved couriers (lib/logistics.ts): fills the
+  // tracking link from its pattern when none is given.
+  courierProviderId: z.string().uuid().nullish(),
 });
 
 // The business's own delivery, sent with an outside courier: who, and how
@@ -623,13 +716,18 @@ dispatchRouter.put('/orders/:id/courier', requireAuth, requireRole(UserRole.WARE
     if (!['PACKING', 'READY_FOR_PICKUP', 'DELIVERED', 'DELIVERY_FAILED', 'RETURNED'].includes(existing.status)) {
       throw new HttpError(409, `Courier details can't be changed now (status: ${existing.status.replaceAll('_', ' ')})`);
     }
+    const provider = input.courierProviderId
+      ? await prisma.courierProvider.findFirst({ where: { id: input.courierProviderId, ...ownerWhere(orderOwner(existing)) } })
+      : null;
+    if (input.courierProviderId && !provider) throw new HttpError(400, 'That courier isn’t one of yours');
     const updated = await prisma.$transaction(async (tx) => {
       const order = await tx.order.update({
         where: { id: existing.id },
         data: {
           courierName: input.courierName,
+          courierProviderId: provider?.id ?? null,
           trackingNumber: input.trackingNumber || null,
-          trackingUrl: input.trackingUrl || null,
+          trackingUrl: input.trackingUrl || (provider ? trackingUrlFor(provider, input.trackingNumber) : null),
           ...(input.courierCostJmd !== undefined ? { courierCostJmd: input.courierCostJmd } : {}),
         },
       });
@@ -655,17 +753,95 @@ dispatchRouter.get('/orders/:id/candidates', requireAuth, requireRole(UserRole.A
     if (!order) throw new HttpError(404, 'Order not found');
     const applications = await prisma.deliveryApplication.findMany({
       where: { ...sellerOf(order), status: 'APPROVED' },
-      include: { driver: { select: { userId: true, isOnline: true, isKycApproved: true, applicantStatus: true, vehicleType: true, user: { select: { fullName: true, phoneNumber: true } } } } },
+      include: { driver: { select: { userId: true, isOnline: true, isKycApproved: true, applicantStatus: true, suspendedAt: true, vehicleType: true, user: { select: { fullName: true, phoneNumber: true } } } } },
     });
     const candidates = [];
     for (const a of applications) {
       const d = a.driver;
-      const approved = d.isKycApproved && d.applicantStatus !== 'REJECTED';
-      const problem = approved ? await driverFitProblem(d.userId, needsOfOrder(order)) : 'Not approved for deliveries';
+      const approved = d.isKycApproved && d.applicantStatus !== 'REJECTED' && !d.suspendedAt;
+      const problem = approved ? await driverFitProblem(d.userId, needsOfOrder(order)) : d.suspendedAt ? 'Suspended by IsleVendor' : 'Not approved for deliveries';
       candidates.push({ driverId: d.userId, name: d.user.fullName, phone: d.user.phoneNumber, vehicleType: d.vehicleType, isOnline: d.isOnline, canTake: problem === null, reason: problem });
     }
     candidates.sort((x, y) => Number(y.canTake) - Number(x.canTake) || Number(y.isOnline) - Number(x.isOnline));
     res.json({ candidates });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ─── Rescheduling and cancelling a pickup ────────────────────────────────
+
+const reschedulePickupSchema = pickupScheduleSchema;
+
+// PUT /api/dispatch/orders/:id/pickup — change where or when a ready
+// IsleDash order is collected, before any package is scanned. A window
+// moved later holds the offer again; a driver already on it is told.
+dispatchRouter.put('/orders/:id/pickup', requireAuth, requireRole(UserRole.WAREHOUSE, UserRole.STORE, UserRole.ADMIN), async (req, res, next) => {
+  try {
+    const schedule = reschedulePickupSchema.parse(req.body ?? {});
+    const existing = await loadOrderForSeller(String(req.params.id), req.user!);
+    if (existing.deliveryMethod !== 'ISLEDASH' || existing.status !== 'READY_FOR_PICKUP') throw new HttpError(409, 'Only an IsleDash order waiting for pickup can be rescheduled');
+    if (await prisma.orderPackage.count({ where: { orderId: existing.id, status: 'PICKUP_SCAN_VERIFIED' } })) throw new HttpError(409, 'The driver has started collecting the packages');
+    await assertLocationOf(schedule.pickupLocationId, orderOwner(existing));
+    const data = {
+      ...scheduleData(schedule),
+      ...(schedule.pickupLocationId !== undefined && { pickupLocationId: schedule.pickupLocationId }),
+    };
+    const later = schedule.when === 'SCHEDULED' && waitsForWindow({ pickupWindowStart: schedule.windowStart! });
+    const order = await prisma.$transaction(async (tx) => {
+      const o = await tx.order.update({ where: { id: existing.id }, data: { ...data, ...(later && !existing.driverId && { pickupOfferedAt: null }) } });
+      const note = schedule.when === 'SCHEDULED' ? `Pickup rescheduled to ${windowText(schedule.windowStart!, schedule.windowEnd!)}` : 'Pickup details changed — ready now';
+      await logTrackingEvent(tx, o.id, o.status, { note, postedBy: req.user!.sub });
+      return o;
+    });
+    if (order.driverId) getSocketServer().to(`driver_${order.driverId}`).emit('PICKUP_RESCHEDULED', { orderId: order.id, pickupWindowStart: order.pickupWindowStart, pickupWindowEnd: order.pickupWindowEnd });
+    const offer = !order.driverId && !later && !order.pickupOfferedAt ? await offerReadyOrder(order) : null;
+    res.json({ order, ...(offer ?? {}) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/dispatch/orders/:id/cancel-pickup — the business takes a ready
+// IsleDash order back to packing (not ready after all, the wrong box…)
+// before any package is scanned. A driver already on it is released.
+dispatchRouter.post('/orders/:id/cancel-pickup', requireAuth, requireRole(UserRole.WAREHOUSE, UserRole.STORE, UserRole.ADMIN), async (req, res, next) => {
+  try {
+    const existing = await loadOrderForSeller(String(req.params.id), req.user!);
+    if (existing.deliveryMethod !== 'ISLEDASH' || existing.status !== 'READY_FOR_PICKUP') throw new HttpError(409, 'Only an IsleDash order waiting for pickup can be taken back');
+    if (await prisma.orderPackage.count({ where: { orderId: existing.id, status: 'PICKUP_SCAN_VERIFIED' } })) throw new HttpError(409, 'The driver has started collecting the packages');
+    await prisma.$transaction(async (tx) => {
+      const moved = await tx.order.updateMany({
+        where: { id: existing.id, status: 'READY_FOR_PICKUP' },
+        data: { status: 'PACKING', driverId: null, pickupOfferedAt: null, pickupWindowStart: null, pickupWindowEnd: null },
+      });
+      if (!moved.count) throw new HttpError(409, 'This order just changed — reload');
+      await movePackages(tx, existing.id, ['READY_FOR_PICKUP'], 'LABEL_GENERATED');
+      await logTrackingEvent(tx, existing.id, 'PACKING', { note: 'Pickup cancelled by the seller — back to packing', postedBy: req.user!.sub });
+    });
+    if (existing.driverId) getSocketServer().to(`driver_${existing.driverId}`).emit('JOB_CANCELLED', { orderId: existing.id });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/dispatch/orders/:id/courier-quotes — what each of the business's
+// active couriers would charge for this order, from their saved rates.
+dispatchRouter.get('/orders/:id/courier-quotes', requireAuth, requireRole(UserRole.WAREHOUSE, UserRole.STORE, UserRole.ADMIN), async (req, res, next) => {
+  try {
+    const order = await loadOrderForSeller(String(req.params.id), req.user!);
+    const couriers = await prisma.courierProvider.findMany({ where: { ...ownerWhere(orderOwner(order)), isActive: true }, orderBy: [{ isDefault: 'desc' }, { companyName: 'asc' }] });
+    const weightLb = order.packedWeightLb ?? order.deliveryWeightLb;
+    const job = {
+      weightLb: weightLb === null ? null : Number(weightLb),
+      distanceKm: order.deliveryDistanceKm === null ? null : Number(order.deliveryDistanceKm),
+      parish: order.deliveryParish,
+      longestSideIn: order.packageLongestSideIn === null ? null : Number(order.packageLongestSideIn),
+    };
+    res.json({
+      quotes: couriers.map((c) => ({ courierProviderId: c.id, companyName: c.companyName, isDefault: c.isDefault, deliveryTime: c.deliveryTime, hasTrackingLink: Boolean(c.trackingUrlTemplate), ...courierQuote(c, job) })),
+    });
   } catch (err) {
     next(err);
   }

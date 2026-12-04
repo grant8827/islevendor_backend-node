@@ -11,6 +11,7 @@ import { setSellerPin } from '../../lib/sellerLocation.js';
 import { APPROVED_SELLER, assertApprovedSeller, assertHasPayoutDetails } from '../../lib/eligibility.js';
 import { imageUrlSchema } from '../../lib/validation.js';
 import { productShippingSchema } from '../../lib/productShipping.js';
+import { assertLocationOf } from '../../lib/logistics.js';
 import { FREE_SHIPPING_POLICY_VERSION, freeShippingProductData, productFreeShippingSchema } from '../../lib/freeShipping.js';
 import { recordAuditEvent } from '../../lib/audit.js';
 import { createWithGeneratedSku } from '../../lib/sku.js';
@@ -146,6 +147,7 @@ shopRouter.post('/products', requireAuth, requireRole(UserRole.STORE, UserRole.A
     const input = createProductSchema.parse(req.body);
     const shop = await assertOwnsShop(input.shopId, req.user!.sub, req.user!.role === UserRole.ADMIN);
     assertApprovedSeller(shop, 'shop');
+    await assertLocationOf(input.pickupLocationId, { shopId: shop.id });
     const free = freeShippingProductData(input, null, req.user!.sub);
 
     const product = await createWithGeneratedSku(input.category, (sku) =>
@@ -169,6 +171,7 @@ shopRouter.post('/products', requireAuth, requireRole(UserRole.STORE, UserRole.A
           isFragile: input.isFragile ?? false,
           isPerishable: input.isPerishable ?? false,
           needsRefrigeration: input.needsRefrigeration ?? false,
+          pickupLocationId: input.pickupLocationId ?? null,
           ...free.data,
           imageUrl: input.images[0],
           images: input.images,
@@ -222,6 +225,7 @@ shopRouter.patch('/products/:id', requireAuth, requireRole(UserRole.STORE, UserR
   try {
     const { images, offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion, ...rest } = updateProductSchema.parse(req.body);
     const product = await assertOwnsProduct(String(req.params.id), req.user!.sub, req.user!.role === UserRole.ADMIN);
+    await assertLocationOf(rest.pickupLocationId, { shopId: product.shopId });
     const free = freeShippingProductData({ offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion }, product, req.user!.sub);
 
     // imageUrl always mirrors images[0] — see schema.prisma comment.
@@ -295,6 +299,8 @@ shopRouter.get('/:shopId/orders', requireAuth, requireRole(UserRole.STORE, UserR
     const orders = await prisma.order.findMany({
       where: {
         shopId: String(req.params.shopId),
+        // Return pickups aren't orders to pack; they show under Returns.
+        returnOfOrderId: null,
         ...(status ? { status: status as 'PACKING' | 'READY_FOR_PICKUP' | 'PICKED_UP' | 'DELIVERED' } : {}),
       },
       include: {

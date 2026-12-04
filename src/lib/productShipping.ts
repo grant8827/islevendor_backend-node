@@ -42,6 +42,8 @@ export const productShippingSchema = z.object({
   isFragile: z.boolean().optional(),
   isPerishable: z.boolean().optional(),
   needsRefrigeration: z.boolean().optional(),
+  // Where it's collected from, when not the business's default (lib/logistics.ts).
+  pickupLocationId: z.string().uuid().nullable().optional(),
 });
 export type ProductShippingInput = z.infer<typeof productShippingSchema>;
 

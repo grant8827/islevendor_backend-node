@@ -43,7 +43,11 @@ async function createApplicantUser(
   role: 'WAREHOUSE' | 'RESELLER' | 'STORE' | 'DRIVER',
 ) {
   const existing = await tx.user.findUnique({ where: { email: input.email } });
-  if (existing) throw new HttpError(409, 'An account with this email already exists');
+  if (existing) {
+    // Each account has one role, so a store owner who also wants to drive
+    // (or resell) signs up again with another email.
+    throw new HttpError(409, 'An account with this email already exists. Each IsleVendor account has one role, so use a different email for this sign-up.');
+  }
 
   const passwordHash = await bcrypt.hash(input.password, SALT_ROUNDS);
   const user = await tx.user.create({
