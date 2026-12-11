@@ -222,7 +222,7 @@ const updateProductSchema = productShippingSchema.merge(productFreeShippingSchem
 // are really the same "update this product" action.
 warehouseRouter.patch('/products/:id', requireAuth, requireRole(UserRole.WAREHOUSE, UserRole.ADMIN), async (req, res, next) => {
   try {
-    const { images, offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion, blockedDeliveryMethods, blockedCourierIds, freeShippingOption, ...rest } =
+    const { images, offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion, blockedDeliveryMethods, blockedCourierIds, freeShippingOption, ownDeliveryFeeJmd, ...rest } =
       updateProductSchema.parse(req.body);
     const product = await assertProductAccess(String(req.params.id), req.user!);
     await assertLocationOf(rest.pickupLocationId, { warehouseId: product.warehouseId });
@@ -233,7 +233,7 @@ warehouseRouter.patch('/products/:id', requireAuth, requireRole(UserRole.WAREHOU
       await assertWarehouseAccess(product.warehouseId, req.user!, { adminOnly: true });
     }
     const free = freeShippingProductData({ offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion }, product, req.user!.sub);
-    const delivery = productDeliveryData({ blockedDeliveryMethods, blockedCourierIds, freeShippingOption, offersFreeShipping }, product, await businessShippers({ warehouseId: product.warehouseId }));
+    const delivery = productDeliveryData({ blockedDeliveryMethods, blockedCourierIds, freeShippingOption, ownDeliveryFeeJmd, offersFreeShipping }, product, await businessShippers({ warehouseId: product.warehouseId }));
 
     const updated = await prisma.masterProduct.update({
       where: { id: product.id },

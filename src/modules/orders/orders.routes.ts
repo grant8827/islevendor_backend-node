@@ -57,6 +57,7 @@ import {
   courierDetail,
   courierRate,
   itemAllows,
+  sellerSettingsFor,
   optionKeySchema,
   parseOptionKey,
   type ItemDelivery,
@@ -307,7 +308,7 @@ function planDelivery(
   isleDash: IsleDashQuote,
   ctx: { pricing: IsleDashPricing; pin: MapPin | null; toParish: Parish | null; labelOf: (key: string) => string },
 ): DeliveryPlan {
-  const { method } = parseOptionKey(key);
+  const { method, courierId } = parseOptionKey(key);
   const seller = sellerLines[0].seller;
   const unitFees = perItemFees(rate, unitsOf(sellerLines));
   const feeJmd = sum(unitFees);
@@ -336,6 +337,10 @@ function planDelivery(
       if (method === 'ISLEDASH' && paid.length) {
         const q = isleDashQuoteFor(seller, ctx.pricing, ctx.pin, weightOf(paid), ctx.toParish, traitsOf(paid));
         if (q.available) paidRate = q.rate;
+      }
+      // Own delivery: the paid items' own fees (lib/itemDelivery.ts).
+      if (method === 'SELLER_DELIVERY' && !courierId && paid.length) {
+        paidRate = rateFor(sellerSettingsFor(seller, paid.map((l) => l.delivery)), 'SELLER_DELIVERY', isleDash) ?? rate;
       }
       funding = fundDelivery(feeJmd, paid.length ? shippingTotal(paidRate, unitsOf(paid)) : new Decimal(0), seller.freeShippingMaxFundedJmd);
     }
@@ -512,7 +517,8 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
         if (!priced.rate) throw new HttpError(400, `${priced.reason ?? `${courier.companyName} can't take this delivery`} — choose another delivery option`);
         rate = priced.rate;
       } else {
-        rate = requireRate(sellerLines[0].seller, method, isleDash);
+        // Own delivery at the items' fees (lib/itemDelivery.ts).
+        rate = requireRate(sellerSettingsFor(sellerLines[0].seller, sellerLines.map((l) => l.delivery)), method, isleDash);
       }
       if (method !== 'PICKUP' && !deliveryAddress) throw new HttpError(400, 'Enter a delivery address');
 
@@ -721,7 +727,8 @@ ordersRouter.post('/quote', async (req, res, next) => {
     const sellers = await Promise.all([...groupBySeller(resolved.filter((r): r is ResolvedLine => r !== null))].map(async ([key, group]) => {
       const sellerAvailable = available.filter((r) => r.sellerKey === key);
       const units = unitsOf(sellerAvailable);
-      const seller = group[0].seller;
+      // Own delivery as these items allow it, at their fees (lib/itemDelivery.ts).
+      const seller = sellerSettingsFor(group[0].seller, sellerAvailable.map((l) => l.delivery));
       const isleDash = isleDashQuoteFor(seller, isleDashPricing, deliveryLocation ?? null, weightOf(sellerAvailable), toParish, traitsOf(sellerAvailable));
       const couriers = await checkoutCouriers(prisma, group[0].shipper);
       const hasFree = sellerAvailable.some((l) => l.freeShipping);

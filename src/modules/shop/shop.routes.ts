@@ -226,12 +226,12 @@ const updateProductSchema = productShippingSchema.merge(productFreeShippingSchem
 // both, mirroring warehouse.routes.ts's PATCH /products/:id.
 shopRouter.patch('/products/:id', requireAuth, requireRole(UserRole.STORE, UserRole.ADMIN), async (req, res, next) => {
   try {
-    const { images, offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion, blockedDeliveryMethods, blockedCourierIds, freeShippingOption, ...rest } =
+    const { images, offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion, blockedDeliveryMethods, blockedCourierIds, freeShippingOption, ownDeliveryFeeJmd, ...rest } =
       updateProductSchema.parse(req.body);
     const product = await assertOwnsProduct(String(req.params.id), req.user!.sub, req.user!.role === UserRole.ADMIN);
     await assertLocationOf(rest.pickupLocationId, { shopId: product.shopId });
     const free = freeShippingProductData({ offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion }, product, req.user!.sub);
-    const delivery = productDeliveryData({ blockedDeliveryMethods, blockedCourierIds, freeShippingOption, offersFreeShipping }, product, await businessShippers({ shopId: product.shopId }));
+    const delivery = productDeliveryData({ blockedDeliveryMethods, blockedCourierIds, freeShippingOption, ownDeliveryFeeJmd, offersFreeShipping }, product, await businessShippers({ shopId: product.shopId }));
 
     // imageUrl always mirrors images[0] — see schema.prisma comment.
     const updated = await prisma.shopProduct.update({

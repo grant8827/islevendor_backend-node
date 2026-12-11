@@ -1,6 +1,6 @@
 import { Decimal } from 'decimal.js';
 import { z } from 'zod';
-import type { CourierProvider, DeliveryMethod } from '@prisma/client';
+import type { CourierProvider, DeliveryMethod, Prisma } from '@prisma/client';
 import { HttpError } from '../middleware/errorHandler.js';
 import { prisma } from './prisma.js';
 import { courierQuote, type CourierJob } from './logistics.js';
@@ -13,6 +13,13 @@ import type { DeliverySettings, ShippingRate } from './deliveryOptions.js';
 // (CourierProvider.offeredAtCheckout). Each item may untick any of them
 // (blockedDeliveryMethods / blockedCourierIds), and may say which one its
 // free shipping is by (freeShippingOption).
+//
+// An item may also set its own-delivery fee (ownDeliveryFeeJmd). Set, the
+// item can go by the business's own delivery at that fee even when the
+// business has no fee of its own; blank, the business's fee applies. Several
+// items in one delivery pay the highest of their fees for the first item and
+// the business's extra-item percent of it for each further one
+// (sellerSettingsFor).
 //
 // A courier delivery is the business's own delivery done by an outside
 // company: the order is SELLER_DELIVERY with courierProviderId set, the fee
@@ -59,12 +66,37 @@ export const ITEM_DELIVERY_SELECT = {
   blockedDeliveryMethods: true,
   blockedCourierIds: true,
   freeShippingOption: true,
+  ownDeliveryFeeJmd: true,
 } as const;
 
 export interface ItemDelivery {
   blockedDeliveryMethods: DeliveryMethod[];
   blockedCourierIds: string[];
   freeShippingOption: string | null;
+  /** Absent on older callers: the business's fee. */
+  ownDeliveryFeeJmd?: Prisma.Decimal | Decimal | null;
+}
+
+type OwnDeliverySettings = Pick<DeliverySettings, 'offersSellerDelivery' | 'sellerDeliveryFeeJmd'>;
+
+/** This item's own-delivery fee: its own, else the business's; null when it can't go that way. */
+export function ownDeliveryFee(seller: OwnDeliverySettings, item: ItemDelivery): Decimal | null {
+  if (item.blockedDeliveryMethods.includes('SELLER_DELIVERY')) return null;
+  if (item.ownDeliveryFeeJmd !== null && item.ownDeliveryFeeJmd !== undefined) return new Decimal(item.ownDeliveryFeeJmd.toString());
+  return seller.offersSellerDelivery && seller.sellerDeliveryFeeJmd !== null ? new Decimal(seller.sellerDeliveryFeeJmd.toString()) : null;
+}
+
+/**
+ * The business's settings as they apply to these items together: its own
+ * delivery is offered only if every item can go that way, at the highest of
+ * their fees. Everything else is the business's own.
+ */
+export function sellerSettingsFor<S extends OwnDeliverySettings>(seller: S, items: ItemDelivery[]): S {
+  if (!items.length) return seller;
+  const fees = items.map((item) => ownDeliveryFee(seller, item));
+  if (fees.some((f) => f === null)) return { ...seller, offersSellerDelivery: false, sellerDeliveryFeeJmd: null };
+  const highest = Decimal.max(...(fees as Decimal[]));
+  return { ...seller, offersSellerDelivery: true, sellerDeliveryFeeJmd: highest as unknown as Prisma.Decimal };
 }
 
 /** Whether this item may ship by `key` (Express follows IsleDash). */
@@ -93,11 +125,16 @@ export function courierDetail(c: Pick<CourierProvider, 'deliveryTime' | 'instruc
   return [c.deliveryTime, c.instructions].filter(Boolean).join(' · ') || null;
 }
 
-/** Every way this business ships, as keys: what an item's settings choose from. */
-export function businessOptionKeys(seller: Pick<DeliverySettings, 'offersIsleDash' | 'offersSellerDelivery' | 'sellerDeliveryFeeJmd' | 'offersPickup'>, couriers: { id: string }[]): string[] {
+/** Every way this business ships, as keys: what an item's settings choose from. `item` adds its own delivery when it has a fee. */
+export function businessOptionKeys(
+  seller: Pick<DeliverySettings, 'offersIsleDash' | 'offersSellerDelivery' | 'sellerDeliveryFeeJmd' | 'offersPickup'>,
+  couriers: { id: string }[],
+  item?: ItemDelivery,
+): string[] {
+  const ownDelivery = item ? ownDeliveryFee(seller, { ...item, blockedDeliveryMethods: [] }) !== null : seller.offersSellerDelivery && seller.sellerDeliveryFeeJmd !== null;
   return [
     ...(seller.offersIsleDash ? ['ISLEDASH'] : []),
-    ...(seller.offersSellerDelivery && seller.sellerDeliveryFeeJmd !== null ? ['SELLER_DELIVERY'] : []),
+    ...(ownDelivery ? ['SELLER_DELIVERY'] : []),
     ...couriers.map((c) => `${COURIER_PREFIX}${c.id}`),
     ...(seller.offersPickup ? ['PICKUP'] : []),
   ];
@@ -111,6 +148,8 @@ export const productDeliverySchema = z.object({
     .union([z.enum(['ISLEDASH', 'SELLER_DELIVERY']), z.string().regex(new RegExp(`^${COURIER_PREFIX}[0-9a-f-]{36}$`, 'i'))])
     .nullable()
     .optional(),
+  // Blank (null): the business's own-delivery fee.
+  ownDeliveryFeeJmd: z.number().min(0).max(100_000).nullable().optional(),
 });
 type ProductDeliveryInput = z.infer<typeof productDeliverySchema>;
 
@@ -125,12 +164,17 @@ export function productDeliveryData(
   current: (ItemDelivery & { offersFreeShipping: boolean }) | null,
   business: { seller: Parameters<typeof businessOptionKeys>[0]; couriers: { id: string }[]; allCourierIds: string[] },
 ) {
-  const untouched = input.blockedDeliveryMethods === undefined && input.blockedCourierIds === undefined && input.freeShippingOption === undefined;
-  const next: ItemDelivery = {
+  const untouched =
+    input.blockedDeliveryMethods === undefined && input.blockedCourierIds === undefined && input.freeShippingOption === undefined && input.ownDeliveryFeeJmd === undefined;
+  const next: ItemDelivery & { ownDeliveryFeeJmd: Decimal | Prisma.Decimal | null } = {
     blockedDeliveryMethods: [...new Set(input.blockedDeliveryMethods ?? current?.blockedDeliveryMethods ?? [])],
     blockedCourierIds: [...new Set((input.blockedCourierIds ?? current?.blockedCourierIds ?? []).map((id) => id.toLowerCase()))],
     freeShippingOption: input.freeShippingOption === undefined ? (current?.freeShippingOption ?? null) : input.freeShippingOption,
+    ownDeliveryFeeJmd:
+      input.ownDeliveryFeeJmd === undefined ? (current?.ownDeliveryFeeJmd ?? null) : input.ownDeliveryFeeJmd === null ? null : new Decimal(input.ownDeliveryFeeJmd).toDecimalPlaces(2),
   };
+  // Not shipping by its own delivery: no fee to keep.
+  if (next.blockedDeliveryMethods.includes('SELLER_DELIVERY')) next.ownDeliveryFeeJmd = null;
   if (next.freeShippingOption && /^courier:/i.test(next.freeShippingOption)) {
     next.freeShippingOption = `${COURIER_PREFIX}${next.freeShippingOption.slice(COURIER_PREFIX.length).toLowerCase()}`;
   }
@@ -141,13 +185,14 @@ export function productDeliveryData(
   if (next.blockedCourierIds.some((id) => !known.has(id))) throw new HttpError(400, 'That courier isn’t one of yours');
 
   if (!untouched) {
-    const allowed = businessOptionKeys(business.seller, business.couriers).filter((key) => itemAllows(next, key));
+    const allowed = businessOptionKeys(business.seller, business.couriers, next).filter((key) => itemAllows(next, key));
     if (!allowed.length) throw new HttpError(400, 'Leave at least one way for this item to ship');
     if (next.freeShippingOption && !allowed.includes(next.freeShippingOption)) {
       throw new HttpError(400, 'Free shipping has to be by a way this item ships — choose another, or tick it above');
     }
   }
-  return untouched && input.offersFreeShipping !== false ? {} : next;
+  if (untouched && input.offersFreeShipping !== false) return {};
+  return { ...next, ownDeliveryFeeJmd: next.ownDeliveryFeeJmd === null ? null : next.ownDeliveryFeeJmd.toString() };
 }
 
 /**
@@ -198,13 +243,26 @@ export async function itemShippers(owner: { shopId: string } | { warehouseId: st
       : prisma.warehouse.findUniqueOrThrow({ where: { id: owner.warehouseId }, select }),
     prisma.courierProvider.findMany({ where: { ...owner, isActive: true }, orderBy: [{ isDefault: 'desc' }, { companyName: 'asc' }] }),
   ]);
+  const ownFee = business.offersSellerDelivery && business.sellerDeliveryFeeJmd !== null ? business.sellerDeliveryFeeJmd : null;
+  // `available`: false when the business hasn't turned that way on in its Shipping tab (the form shows why).
+  // Own delivery is always there: an item can set its own fee (`defaultFeeJmd` is the business's, if any).
   const shippers = [
-    ...(business.offersIsleDash ? [{ key: 'ISLEDASH', label: 'IsleDash delivery', price: "IsleVendor's rate, by distance and weight", deliveryTime: null, canBeFree: true }] : []),
-    ...(business.offersSellerDelivery && business.sellerDeliveryFeeJmd !== null
-      ? [{ key: 'SELLER_DELIVERY', label: 'Your own delivery', price: `${jmd(business.sellerDeliveryFeeJmd)} per delivery`, deliveryTime: business.sellerDeliveryNote, canBeFree: true }]
-      : []),
-    ...couriers.filter(checkoutCourier).map((c) => ({ key: `${COURIER_PREFIX}${c.id}`, label: c.companyName, price: courierRateSummary(c), deliveryTime: c.deliveryTime, canBeFree: true })),
-    ...(business.offersPickup ? [{ key: 'PICKUP', label: 'Pickup', price: 'Free — the customer collects', deliveryTime: null, canBeFree: false }] : []),
+    business.offersIsleDash
+      ? { key: 'ISLEDASH', label: 'IsleDash delivery', price: "IsleVendor's rate, by distance and weight", deliveryTime: null, canBeFree: true, available: true }
+      : { key: 'ISLEDASH', label: 'IsleDash delivery', price: 'Turn on IsleDash in your Shipping tab to use it', deliveryTime: null, canBeFree: false, available: false },
+    {
+      key: 'SELLER_DELIVERY',
+      label: 'Your own delivery',
+      price: ownFee !== null ? `${jmd(ownFee)} per delivery, unless you set this item's own` : 'Set this item’s delivery cost',
+      deliveryTime: business.sellerDeliveryNote,
+      canBeFree: true,
+      available: true,
+      defaultFeeJmd: ownFee === null ? null : ownFee.toString(),
+    },
+    ...couriers.filter(checkoutCourier).map((c) => ({ key: `${COURIER_PREFIX}${c.id}`, label: c.companyName, price: courierRateSummary(c), deliveryTime: c.deliveryTime, canBeFree: true, available: true })),
+    business.offersPickup
+      ? { key: 'PICKUP', label: 'Pickup', price: 'Free — the customer collects', deliveryTime: null, canBeFree: false, available: true }
+      : { key: 'PICKUP', label: 'Pickup', price: 'Turn on pickup (with where to collect) in your Shipping tab to use it', deliveryTime: null, canBeFree: false, available: false },
   ];
   return {
     shippers,

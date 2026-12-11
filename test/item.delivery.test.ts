@@ -26,8 +26,8 @@ describe('item delivery choices', () => {
 
   const call = (method: string, path: string, user?: TestUser, body?: unknown) => api(server, path, { method, token: user?.token, body });
 
-  /** An approved shop offering IsleDash, its own delivery (J$800) and pickup, with two couriers. */
-  async function shop() {
+  /** An approved shop offering IsleDash, its own delivery (J$800, extra items at 50%) and pickup, with two couriers. */
+  async function shop(delivery: object = {}) {
     const owner = await createUser('STORE');
     await createLedgerAccount(owner.id, 'STORE');
     const shopId = await createShop(owner.id);
@@ -36,6 +36,7 @@ describe('item delivery choices', () => {
       offersSellerDelivery: true,
       sellerDeliveryFeeJmd: 800,
       offersPickup: true,
+      ...delivery,
     });
     assert.equal(put.status, 200, JSON.stringify(put.body));
     const courier = async (body: object) => {
@@ -173,15 +174,80 @@ describe('item delivery choices', () => {
     const res = await call('GET', `/logistics/shop/${s.shopId}/item-shippers`, s.owner);
     assert.equal(res.status, 200);
     assert.deepEqual(
-      res.body.shippers.map((x: any) => [x.key, x.price]),
+      res.body.shippers.map((x: any) => [x.key, x.price, x.available]),
       [
-        ['ISLEDASH', "IsleVendor's rate, by distance and weight"],
-        ['SELLER_DELIVERY', 'J$800 per delivery'],
-        [`COURIER:${s.knutsford}`, 'J$600 per delivery'],
-        ['PICKUP', 'Free — the customer collects'],
+        ['ISLEDASH', "IsleVendor's rate, by distance and weight", true],
+        ['SELLER_DELIVERY', "J$800 per delivery, unless you set this item's own", true],
+        [`COURIER:${s.knutsford}`, 'J$600 per delivery', true],
+        ['PICKUP', 'Free — the customer collects', true],
       ],
     );
+    assert.equal(res.body.shippers[1].defaultFeeJmd, '800');
+
+    // Ways the shop hasn't turned on still show, as unavailable; its own delivery is always there.
+    const pickupOnly = await shop({ offersIsleDash: false, offersSellerDelivery: false, sellerDeliveryFeeJmd: null });
+    const other = await call('GET', `/logistics/shop/${pickupOnly.shopId}/item-shippers`, pickupOnly.owner);
+    const byKey = Object.fromEntries(other.body.shippers.map((x: any) => [x.key, x]));
+    assert.equal(byKey.ISLEDASH.available, false);
+    assert.equal(byKey.SELLER_DELIVERY.available, true);
+    assert.equal(byKey.SELLER_DELIVERY.defaultFeeJmd, null);
+    assert.equal(byKey.SELLER_DELIVERY.price, 'Set this item’s delivery cost');
     assert.deepEqual(res.body.notAtCheckout.map((c: any) => c.label), ['Back Office Couriers']);
     assert.equal((await call('GET', `/logistics/shop/${s.shopId}/item-shippers`, await createUser('STORE'))).status, 403);
+  });
+
+  it('prices own delivery by the item’s own fee — the highest in a cart, extra items at the shop’s percent', async () => {
+    const s = await shop();
+    const ownFee = async (items: object[]) => optionsOf(await quote(items), s.key).find((o: any) => o.method === 'SELLER_DELIVERY');
+    const bulky = await s.item({ title: 'Bulky', ownDeliveryFeeJmd: 1200 });
+    const small = await s.item({ title: 'Small', ownDeliveryFeeJmd: 500 });
+    const plain = await s.item({ title: 'Plain' });
+
+    assert.equal((await ownFee([s.line(bulky.id)])).feeJmd, '1200.00', 'its own fee, not the shop’s J$800');
+    assert.equal((await ownFee([s.line(small.id)])).feeJmd, '500.00');
+    assert.equal((await ownFee([s.line(plain.id)])).feeJmd, '800.00', 'no fee of its own: the shop’s');
+    assert.equal((await ownFee([s.line(small.id), s.line(bulky.id)])).feeJmd, '1800.00', 'the highest (J$1,200), plus 50% of it for the second item');
+    assert.equal((await ownFee([s.line(small.id), s.line(plain.id)])).feeJmd, '1200.00', 'the shop’s J$800 is the highest here');
+
+    const placed = await checkout([s.line(small.id), s.line(bulky.id)], s.key, 'SELLER_DELIVERY');
+    assert.equal(placed.status, 201, JSON.stringify(placed.body));
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: placed.body.orders[0].id } });
+    assert.equal(Number(order.sellerDeliveryFeeJmd), 1800);
+  });
+
+  it('offers own delivery for an item with its own fee even when the shop has none', async () => {
+    const s = await shop({ offersSellerDelivery: false, sellerDeliveryFeeJmd: null });
+    const priced = await s.item({ title: 'Table', ownDeliveryFeeJmd: 700 });
+    const plain = await s.item({ title: 'Mug' });
+    const methods = async (items: object[]) => optionsOf(await quote(items), s.key).map((o: any) => o.method);
+
+    assert.ok((await methods([s.line(priced.id)])).includes('SELLER_DELIVERY'));
+    assert.ok(!(await methods([s.line(plain.id)])).includes('SELLER_DELIVERY'), 'no fee anywhere: not offered');
+    assert.ok(!(await methods([s.line(priced.id), s.line(plain.id)])).includes('SELLER_DELIVERY'), 'only if every item can go that way');
+
+    const placed = await checkout([s.line(priced.id)], s.key, 'SELLER_DELIVERY');
+    assert.equal(placed.status, 201, JSON.stringify(placed.body));
+    const order = await prisma.order.findUniqueOrThrow({ where: { id: placed.body.orders[0].id } });
+    assert.equal(Number(order.sellerDeliveryFeeJmd), 700);
+    assert.equal((await checkout([s.line(plain.id)], s.key, 'SELLER_DELIVERY')).status, 400);
+  });
+
+  it('saves an item’s own-delivery fee, and clears it when own delivery is unticked', async () => {
+    const s = await shop({ offersIsleDash: false, offersSellerDelivery: false, sellerDeliveryFeeJmd: null });
+    const base = { shopId: s.shopId, title: 'Desk', category: 'Home', priceJmd: 5000, stockQuantity: 5, images: ['https://example.com/a.jpg'], blockedCourierIds: [s.knutsford] };
+    const create = (body: object) => call('POST', '/shop/products', s.owner, { ...base, ...body });
+
+    // Pickup unticked, and no fee: nothing left.
+    const none = await create({ blockedDeliveryMethods: ['PICKUP'] });
+    assert.equal(none.status, 400);
+    assert.match(none.body.error, /at least one way/);
+
+    const ok = await create({ blockedDeliveryMethods: ['PICKUP'], ownDeliveryFeeJmd: 950 });
+    assert.equal(ok.status, 201, JSON.stringify(ok.body));
+    assert.equal(Number(ok.body.ownDeliveryFeeJmd), 950);
+
+    const unticked = await call('PATCH', `/shop/products/${ok.body.id}`, s.owner, { blockedDeliveryMethods: ['SELLER_DELIVERY'] });
+    assert.equal(unticked.status, 200, JSON.stringify(unticked.body));
+    assert.equal(unticked.body.ownDeliveryFeeJmd, null);
   });
 });
