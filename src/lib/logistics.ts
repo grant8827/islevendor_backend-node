@@ -97,8 +97,13 @@ export const courierProviderSchema = z
     instructions: text(500),
     isActive: z.boolean().optional(),
     isDefault: z.boolean().optional(),
+    // Buyers may choose it at checkout, at these rates (lib/itemDelivery.ts).
+    offeredAtCheckout: z.boolean().optional(),
   })
   .superRefine((v, ctx) => {
+    if (v.offeredAtCheckout && v.rateMethod === 'CUSTOM') {
+      ctx.addIssue({ code: 'custom', path: ['offeredAtCheckout'], message: 'A courier that quotes each time has no price to show buyers — set its rates first' });
+    }
     const need = (field: keyof typeof v, why: string) => v[field] == null && ctx.addIssue({ code: 'custom', path: [field], message: why });
     if (v.rateMethod === 'FIXED') need('fixedFeeJmd', 'Enter the fixed fee');
     if (v.rateMethod === 'WEIGHT') need('perLbJmd', 'Enter the charge per pound');

@@ -455,6 +455,16 @@ model MasterProduct {
   freeShippingAcknowledgedAt DateTime?        @map("free_shipping_acknowledged_at") @db.Timestamptz
   freeShippingAcknowledgedBy String?          @map("free_shipping_acknowledged_by") @db.Uuid
   freeShippingPolicyVersion  String?          @map("free_shipping_policy_version")
+  // Which of the business's ways of shipping this item may NOT use
+  // (lib/itemDelivery.ts): a fridge can't go by courier, a sofa can't be
+  // picked up. Empty lists: every way the business offers. New ways the
+  // business adds later are allowed until unticked.
+  blockedDeliveryMethods     DeliveryMethod[] @default([]) @map("blocked_delivery_methods")
+  blockedCourierIds          String[]         @default([]) @map("blocked_courier_ids") @db.Uuid
+  // Free shipping by one shipper only: ISLEDASH, SELLER_DELIVERY or
+  // COURIER:<CourierProvider.id>. Null: the business's free-shipping
+  // methods (Shipping tab) decide.
+  freeShippingOption         String?          @map("free_shipping_option")
   // imageUrl is always images[0] — kept as its own column so every existing
   // read site (ProductCard, cart, etc.) can keep reading a single field
   // without knowing about the gallery. images[] holds the full gallery,
@@ -754,6 +764,10 @@ model ShopProduct {
   freeShippingAcknowledgedAt DateTime?    @map("free_shipping_acknowledged_at") @db.Timestamptz
   freeShippingAcknowledgedBy String?      @map("free_shipping_acknowledged_by") @db.Uuid
   freeShippingPolicyVersion  String?      @map("free_shipping_policy_version")
+  // See MasterProduct: the ways this item may not ship, and its free shipper.
+  blockedDeliveryMethods     DeliveryMethod[] @default([]) @map("blocked_delivery_methods")
+  blockedCourierIds          String[]     @default([]) @map("blocked_courier_ids") @db.Uuid
+  freeShippingOption         String?      @map("free_shipping_option")
   // See MasterProduct.imageUrl/images for why both exist.
   imageUrl                   String?      @map("image_url")
   images                     String[]     @default([])
@@ -1981,6 +1995,9 @@ model CourierProvider {
   instructions        String?
   isActive            Boolean           @default(true) @map("is_active")
   isDefault           Boolean           @default(false) @map("is_default")
+  // Buyers may choose it at checkout, at its rate (lib/itemDelivery.ts).
+  // Off until the business turns it on; never for CUSTOM (no price to show).
+  offeredAtCheckout   Boolean           @default(false) @map("offered_at_checkout")
   createdAt           DateTime          @default(now()) @map("created_at") @db.Timestamptz
   updatedAt           DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
 

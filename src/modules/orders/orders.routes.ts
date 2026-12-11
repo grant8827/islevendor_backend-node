@@ -29,6 +29,7 @@ import {
   FreeShippingUnfundedError,
   allocate,
   describeFreeShipping,
+  freeMethods,
   freeShippingBlocker,
   fundDelivery,
   type FreeShippingRules,
@@ -50,13 +51,26 @@ import { formatAddress, mapPinSchema } from '../../lib/customerAddress.js';
 import { customerCodeView } from '../../lib/deliveryCode.js';
 import { returnWindowEnd } from '../settlement/settlement.routes.js';
 import { ITEMS_IN_ORDER, summarizeItems, toItemView } from '../../lib/orderItems.js';
+import {
+  CHECKOUT_COURIER_WHERE,
+  COURIER_PREFIX,
+  courierDetail,
+  courierRate,
+  itemAllows,
+  optionKeySchema,
+  parseOptionKey,
+  type ItemDelivery,
+} from '../../lib/itemDelivery.js';
+import type { CourierProvider } from '@prisma/client';
 
 export const ordersRouter = Router();
 
-// What a customer may choose. ISLEDASH_EXPRESS is IsleDash with the express
-// surcharge, when it's offered (see expressAvailable); the order is an
-// ISLEDASH order with isExpress set.
-const deliveryMethodSchema = z.enum(['ISLEDASH', 'ISLEDASH_EXPRESS', 'SELLER_DELIVERY', 'PICKUP']);
+// What a customer may choose (lib/itemDelivery.ts). ISLEDASH_EXPRESS is
+// IsleDash with the express surcharge, when it's offered (see
+// expressAvailable); the order is an ISLEDASH order with isExpress set.
+// COURIER:<id> is one of the business's couriers; the order is a
+// SELLER_DELIVERY order with courierProviderId set.
+const deliveryMethodSchema = optionKeySchema;
 
 const lineSchema = z.object({
   // AFFILIATE: sellerId = ResellerStore.id, productId = MasterProduct.id (via that store's listing).
@@ -118,6 +132,8 @@ interface ResolvedLine {
   shipper: { kind: 'shop' | 'warehouse'; id: string; name: string };
   /** The product offers free shipping (lib/freeShipping.ts). */
   freeShipping: boolean;
+  /** The ways this item may not ship, and its free shipper (lib/itemDelivery.ts). */
+  delivery: ItemDelivery;
   /** What this line credits the shipper at payment, before any free-shipping deduction (ledger.service.ts). */
   vendorProceedsJmd: Decimal;
   stockQuantity: number;
@@ -160,6 +176,7 @@ async function resolveLine(db: Db, line: Line, pricing: VolumetricSettings): Pro
       seller: product.shop,
       shipper: { kind: 'shop', id: product.shop.id, name: product.shop.shopName },
       freeShipping: product.offersFreeShipping,
+      delivery: product,
       vendorProceedsJmd: itemTotal,
       stockQuantity: product.stockQuantity,
       weightLb: lineWeight(product, line.quantity, pricing),
@@ -201,6 +218,7 @@ async function resolveLine(db: Db, line: Line, pricing: VolumetricSettings): Pro
     seller: warehouse,
     shipper: { kind: 'warehouse', id: warehouse.id, name: warehouse.name },
     freeShipping: listing.masterProduct.offersFreeShipping,
+    delivery: listing.masterProduct,
     // The warehouse is credited the wholesale price, plus the margin when it
     // sells on its own house store (ledger.service.ts).
     vendorProceedsJmd: listing.store.houseWarehouseId ? price.wholesaleTotalJmd.plus(price.resellerMarginJmd) : price.wholesaleTotalJmd,
@@ -263,13 +281,33 @@ interface DeliveryPlan {
   unfunded: { vendorJmd: Decimal; proceedsJmd: Decimal; lines: ResolvedLine[] } | null;
 }
 
+/**
+ * Whether this line ships free by option `key`: its own free shipper when it
+ * names one (lib/itemDelivery.ts), otherwise the business's free-shipping
+ * methods — which never include a courier.
+ */
+function freeBy(line: ResolvedLine, key: string): boolean {
+  if (!line.freeShipping) return false;
+  const { baseKey, method } = parseOptionKey(key);
+  if (line.delivery.freeShippingOption) return line.delivery.freeShippingOption === baseKey;
+  return !baseKey.startsWith(COURIER_PREFIX) && freeMethods(line.seller).includes(method);
+}
+
+/** Why a free-shipping item doesn't ship free by `key`, when the reason is which shipper. */
+function wrongShipperReason(lines: ResolvedLine[], labelOf: (key: string) => string): string | null {
+  const named = lines.find((l) => l.freeShipping && l.delivery.freeShippingOption);
+  if (named) return `Free shipping on ${named.title} is by ${labelOf(named.delivery.freeShippingOption!)}`;
+  return null;
+}
+
 function planDelivery(
   sellerLines: ResolvedLine[],
-  method: DeliveryMethod,
+  key: string,
   rate: ShippingRate,
   isleDash: IsleDashQuote,
-  ctx: { pricing: IsleDashPricing; pin: MapPin | null; toParish: Parish | null },
+  ctx: { pricing: IsleDashPricing; pin: MapPin | null; toParish: Parish | null; labelOf: (key: string) => string },
 ): DeliveryPlan {
+  const { method } = parseOptionKey(key);
   const seller = sellerLines[0].seller;
   const unitFees = perItemFees(rate, unitsOf(sellerLines));
   const feeJmd = sum(unitFees);
@@ -277,16 +315,23 @@ function planDelivery(
   let funding: Funding | null = null;
   let freeReason: string | null = null;
   if (method !== 'PICKUP' && feeJmd.greaterThan(0) && sellerLines.some((l) => l.freeShipping)) {
-    freeReason = freeShippingBlocker(seller, {
-      method,
-      toParish: ctx.toParish,
-      distanceKm: isleDash.distanceKm,
-      goodsJmd: sum(sellerLines.map((l) => l.goodsTotalJmd)),
-      weightLb: weightOf(sellerLines),
-    });
-    if (!freeReason) {
+    const free = sellerLines.filter((l) => freeBy(l, key));
+    const byOwnShipper = sellerLines.some((l) => l.freeShipping && l.delivery.freeShippingOption);
+    freeReason =
+      !free.length && byOwnShipper
+        ? wrongShipperReason(sellerLines, ctx.labelOf)
+        : freeShippingBlocker(seller, {
+            method,
+            toParish: ctx.toParish,
+            distanceKm: isleDash.distanceKm,
+            goodsJmd: sum(sellerLines.map((l) => l.goodsTotalJmd)),
+            weightLb: weightOf(sellerLines),
+            // Lines matched by their own shipper skip the business's method list.
+            methodChecked: free.length > 0,
+          });
+    if (!freeReason && free.length) {
       // The customer pays what the delivery would cost without the free items.
-      const paid = sellerLines.filter((l) => !l.freeShipping);
+      const paid = sellerLines.filter((l) => !freeBy(l, key));
       let paidRate = rate;
       if (method === 'ISLEDASH' && paid.length) {
         const q = isleDashQuoteFor(seller, ctx.pricing, ctx.pin, weightOf(paid), ctx.toParish, traitsOf(paid));
@@ -451,15 +496,29 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
     for (const [sellerKey, sellerLines] of groupBySeller(resolved)) {
       const chosen = input.deliveryMethods[sellerKey];
       if (!chosen) throw new HttpError(400, `Choose how you want to get the items from ${sellerLines[0].sellerName}`);
-      const express = chosen === 'ISLEDASH_EXPRESS';
-      const method: DeliveryMethod = express ? 'ISLEDASH' : chosen;
+      const { method, express, courierId } = parseOptionKey(chosen);
       const isleDash = isleDashQuoteFor(sellerLines[0].seller, isleDashPricing, pin, weightOf(sellerLines), toParish, traitsOf(sellerLines));
-      const rate = requireRate(sellerLines[0].seller, method, isleDash);
+      // Each item may rule some ways out (lib/itemDelivery.ts).
+      const ruledOut = sellerLines.find((l) => !itemAllows(l.delivery, chosen));
+      if (ruledOut) throw new HttpError(400, `${ruledOut.title} can't ship that way — choose another delivery option`);
+      const couriers = await checkoutCouriers(tx, sellerLines[0].shipper);
+      let rate: ShippingRate;
+      let courier: CourierProvider | null = null;
+      if (courierId) {
+        // One of the business's couriers, at its own price for the delivery.
+        courier = couriers.find((c) => c.id.toLowerCase() === courierId.toLowerCase()) ?? null;
+        if (!courier) throw new HttpError(400, "This seller doesn't offer that courier any more — choose another delivery option");
+        const priced = courierRate(courier, courierJob(sellerLines, isleDash, toParish));
+        if (!priced.rate) throw new HttpError(400, `${priced.reason ?? `${courier.companyName} can't take this delivery`} — choose another delivery option`);
+        rate = priced.rate;
+      } else {
+        rate = requireRate(sellerLines[0].seller, method, isleDash);
+      }
       if (method !== 'PICKUP' && !deliveryAddress) throw new HttpError(400, 'Enter a delivery address');
 
       // This seller's shipping, unit by unit in cart order, then summed per
       // order, and who pays it (free shipping: lib/freeShipping.ts).
-      let plan = planDelivery(sellerLines, method, rate, isleDash, { pricing: isleDashPricing, pin, toParish });
+      let plan = planDelivery(sellerLines, chosen, rate, isleDash, { pricing: isleDashPricing, pin, toParish, labelOf: shipperLabel(couriers) });
       if (express) {
         if (!(await expressAvailable(isleDashPricing, sellerLines))) {
           throw new HttpError(409, `IsleDash Express isn't available from ${sellerLines[0].sellerName} right now — choose standard IsleDash delivery`);
@@ -507,14 +566,18 @@ async function placeCheckout(customerId: string, input: CheckoutInput) {
             shippingFunding: fundingSnapshot(plan, planned) ?? Prisma.DbNull,
             platformCommissionJmd: sum(lines.map((l) => l.platformCommissionJmd)).toFixed(2),
             deliveryMethod: method,
+            // The courier the customer chose; the business books it (lib/itemDelivery.ts).
+            courierProviderId: courier?.id ?? null,
+            courierName: courier?.companyName ?? null,
             // A pickup records where to collect, so every seller view and
             // label shows it.
             deliveryAddress: method === 'PICKUP' ? `Customer pickup: ${pickupLocationOf(lines[0].seller)}` : deliveryAddress!,
             // Where the driver goes; not needed when the customer collects.
             deliveryLatitude: method === 'PICKUP' || !pin ? null : pin.latitude.toFixed(6),
             deliveryLongitude: method === 'PICKUP' || !pin ? null : pin.longitude.toFixed(6),
-            deliveryDistanceKm: method === 'ISLEDASH' && isleDash.distanceKm ? isleDash.distanceKm.toFixed(2) : null,
-            deliveryWeightLb: method === 'ISLEDASH' ? weightOf(lines).toFixed(2) : null,
+            // Kept for IsleDash's price, and for the courier's (dispatch courier-quotes).
+            deliveryDistanceKm: (method === 'ISLEDASH' || courier) && isleDash.distanceKm ? isleDash.distanceKm.toFixed(2) : null,
+            deliveryWeightLb: method === 'ISLEDASH' || courier ? weightOf(lines).toFixed(2) : null,
             deliveryParish: method === 'PICKUP' ? null : toParish,
             isleDashQuote:
               method === 'ISLEDASH'
@@ -589,6 +652,50 @@ const quoteSchema = z.object({
 // — the delivery options it offers, each priced for all of that business's
 // items together. Customers choose one option per seller, then check out.
 // Public, like the marketplace — a guest can build a cart.
+/** A business's couriers buyers can choose (lib/itemDelivery.ts). */
+function checkoutCouriers(db: Db, shipper: ResolvedLine['shipper']) {
+  return db.courierProvider.findMany({
+    where: { ...(shipper.kind === 'shop' ? { shopId: shipper.id } : { warehouseId: shipper.id }), ...CHECKOUT_COURIER_WHERE },
+    orderBy: [{ isDefault: 'desc' }, { companyName: 'asc' }],
+  });
+}
+
+/** A shipper's name in a sentence ("Free shipping on X is by …"). */
+const shipperLabel = (couriers: Pick<CourierProvider, 'id' | 'companyName'>[]) => (key: string) => {
+  if (key === 'ISLEDASH') return 'IsleDash delivery';
+  if (key === 'SELLER_DELIVERY') return "the seller's own delivery";
+  const id = key.slice(COURIER_PREFIX.length).toLowerCase();
+  return couriers.find((c) => c.id.toLowerCase() === id)?.companyName ?? 'a courier';
+};
+
+/** What a courier needs to price one business's delivery. */
+const courierJob = (lines: ResolvedLine[], isleDash: IsleDashQuote, toParish: Parish | null) => ({
+  weightLb: weightOf(lines).toNumber(),
+  distanceKm: isleDash.distanceKm?.toNumber() ?? null,
+  parish: toParish,
+  longestSideIn: traitsOf(lines).longestSideIn?.toNumber() ?? null,
+});
+
+type QuoteOption = Omit<DeliveryOption, 'method'> & { method: string };
+
+/** A courier as a checkout option, before who-pays is worked out. */
+function courierOption(c: CourierProvider, key: string, rate: ShippingRate): QuoteOption {
+  return {
+    method: key,
+    label: c.companyName,
+    feeJmd: shippingTotal(rate, 1).toFixed(2),
+    firstItemFeeJmd: rate.baseFeeJmd.toFixed(2),
+    extraItemFeeJmd: '0.00',
+    detail: courierDetail(c),
+    needsAddress: true,
+    distanceKm: null,
+    distanceMiles: null,
+    weightLb: null,
+    charges: [],
+    parishRate: false,
+  };
+}
+
 ordersRouter.post('/quote', async (req, res, next) => {
   try {
     const { items, deliveryLocation, deliveryParish } = quoteSchema.parse(req.body);
@@ -616,9 +723,12 @@ ordersRouter.post('/quote', async (req, res, next) => {
       const units = unitsOf(sellerAvailable);
       const seller = group[0].seller;
       const isleDash = isleDashQuoteFor(seller, isleDashPricing, deliveryLocation ?? null, weightOf(sellerAvailable), toParish, traitsOf(sellerAvailable));
+      const couriers = await checkoutCouriers(prisma, group[0].shipper);
       const hasFree = sellerAvailable.some((l) => l.freeShipping);
-      const ctx = { pricing: isleDashPricing, pin: deliveryLocation ?? null, toParish };
-      const decorate = (option: DeliveryOption, plan: DeliveryPlan) => ({
+      const ctx = { pricing: isleDashPricing, pin: deliveryLocation ?? null, toParish, labelOf: shipperLabel(couriers) };
+      // Only ways every one of this business's items may ship (lib/itemDelivery.ts).
+      const allowed = (optionKey: string) => sellerAvailable.every((l) => itemAllows(l.delivery, optionKey));
+      const decorate = (option: QuoteOption, plan: DeliveryPlan) => ({
         ...option,
         // feeJmd becomes what the customer pays; fullFeeJmd is the delivery's real cost.
         feeJmd: (plan.funding?.customerJmd ?? plan.feeJmd).toFixed(2),
@@ -631,20 +741,22 @@ ordersRouter.post('/quote', async (req, res, next) => {
               capped: plan.funding?.capped ?? false,
               // Why it doesn't apply this time; the customer pays the fee.
               reason: plan.freeReason,
-              // The seller can't cover it: this option can't be chosen.
+              // The business can't cover it: this option can't be chosen.
               blocked: plan.unfunded ? `${group[0].shipper.name} can't cover free delivery on this order right now — choose another option` : null,
             },
         express: false,
       });
       const options = [];
-      for (const option of deliveryOptionsFor(seller, isleDash, Math.max(units, 1))) {
+      const offered = deliveryOptionsFor(seller, isleDash, Math.max(units, 1));
+      for (const option of offered.filter((o) => o.method !== 'PICKUP')) {
+        if (!allowed(option.method)) continue;
         const rate = rateFor(seller, option.method, isleDash);
-        if (option.method === 'PICKUP' || !rate || !sellerAvailable.length) {
-          options.push({ ...option, fullFeeJmd: option.feeJmd, freeShipping: null, express: false });
+        if (!rate || !sellerAvailable.length) {
+          options.push({ ...option, fullFeeJmd: option.feeJmd, freeShipping: null, express: false, courier: null });
           continue;
         }
         const plan = planDelivery(sellerAvailable, option.method, rate, isleDash, ctx);
-        options.push(decorate(option, plan));
+        options.push({ ...decorate(option, plan), courier: null });
         // Right after standard IsleDash: Express, when a driver can take it now.
         if (option.method === 'ISLEDASH' && (await expressAvailable(isleDashPricing, sellerAvailable))) {
           const surcharge = isleDashPricing.expressSurchargeJmd;
@@ -657,15 +769,42 @@ ordersRouter.post('/quote', async (req, res, next) => {
             firstItemFeeJmd: new Decimal(option.firstItemFeeJmd).plus(surcharge).toFixed(2),
             express: true,
             expressSurchargeJmd: surcharge.toFixed(2),
+            courier: null,
           });
         }
       }
+      // The business's couriers, each at its own price for the whole delivery.
+      if (sellerAvailable.length) {
+        const job = courierJob(sellerAvailable, isleDash, toParish);
+        for (const c of couriers) {
+          const optionKey = `${COURIER_PREFIX}${c.id}`;
+          if (!allowed(optionKey)) continue;
+          const { rate } = courierRate(c, job);
+          if (!rate) continue;
+          const plan = planDelivery(sellerAvailable, optionKey, rate, isleDash, ctx);
+          options.push({
+            ...decorate(courierOption(c, optionKey, rate), plan),
+            courier: { id: c.id, name: c.companyName, deliveryTime: c.deliveryTime },
+          });
+        }
+      }
+      // Pickup last: always free.
+      const pickup = offered.find((o) => o.method === 'PICKUP');
+      if (pickup && allowed('PICKUP')) options.push({ ...pickup, fullFeeJmd: pickup.feeJmd, freeShipping: null, express: false, courier: null });
+
       return {
         key,
         name: group[0].sellerName,
         units,
         options,
-        isleDashUnavailable: isleDashUnavailableReason(seller, isleDash),
+        // The business ships, but not one way all these items allow.
+        optionsUnavailableReason:
+          !options.length && (offered.length || couriers.length)
+            ? sellerAvailable.length > 1
+              ? `These items from ${group[0].sellerName} can't ship together — buy them in separate orders`
+              : `${group[0].sellerName} can't ship this item right now`
+            : null,
+        isleDashUnavailable: allowed('ISLEDASH') ? isleDashUnavailableReason(seller, isleDash) : null,
         freeShippingTerms: hasFree ? describeFreeShipping(seller) : null,
       };
     }));

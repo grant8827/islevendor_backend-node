@@ -63,7 +63,7 @@ const day = (d: Date) => d.toLocaleDateString('en-JM', { day: 'numeric', month: 
 const METHOD_LABEL: Record<DeliveryMethod, string> = { ISLEDASH: 'IsleDash delivery', SELLER_DELIVERY: "the seller's own delivery", PICKUP: 'pickup' };
 
 /** Methods the business both offers and makes free. */
-function freeMethods(rules: FreeShippingRules): DeliveryMethod[] {
+export function freeMethods(rules: FreeShippingRules): DeliveryMethod[] {
   return rules.freeShippingMethods.filter((m) => (m === 'ISLEDASH' ? rules.offersIsleDash : m === 'SELLER_DELIVERY' ? rules.offersSellerDelivery : false));
 }
 
@@ -74,9 +74,17 @@ export function freeShippingLive(rules: FreeShippingRules, now = new Date()): bo
   return freeMethods(rules).length > 0;
 }
 
-/** The conditions, in words, for the product page and cart: what a customer should know before checkout. */
-export function describeFreeShipping(rules: FreeShippingRules): string[] {
-  const terms = [`By ${freeMethods(rules).map((m) => METHOD_LABEL[m]).join(' or ')}`];
+/** An item's own free shipper (lib/itemDelivery.ts) in words. */
+const optionLabel = (option: string) =>
+  option === 'ISLEDASH' ? METHOD_LABEL.ISLEDASH : option === 'SELLER_DELIVERY' ? METHOD_LABEL.SELLER_DELIVERY : "the seller's courier";
+
+/**
+ * The conditions, in words, for the product page and cart: what a customer
+ * should know before checkout. `option`: the item's own free shipper, when
+ * it names one instead of the business's methods.
+ */
+export function describeFreeShipping(rules: FreeShippingRules, option: string | null = null): string[] {
+  const terms = [`By ${option ? optionLabel(option) : freeMethods(rules).map((m) => METHOD_LABEL[m]).join(' or ')}`];
   const min = dec(rules.freeShippingMinOrderJmd);
   if (min?.greaterThan(0)) terms.push(`On orders from this seller of ${jmd(min)} or more`);
   if (rules.freeShippingParishes.length) terms.push(`To ${rules.freeShippingParishes.join(', ')} only`);
@@ -100,13 +108,15 @@ export interface FreeShippingContext {
   /** The whole delivery's chargeable weight. */
   weightLb: Decimal;
   now?: Date;
+  /** The items were already matched to this delivery by their own free shipper (lib/itemDelivery.ts). */
+  methodChecked?: boolean;
 }
 
 /** Why free shipping doesn't apply to this delivery, or null when it does. */
 export function freeShippingBlocker(rules: FreeShippingRules, ctx: FreeShippingContext): string | null {
   const now = ctx.now ?? new Date();
   if (ctx.method === 'PICKUP') return 'Pickup is always free';
-  if (!freeMethods(rules).includes(ctx.method)) return `Free shipping is only by ${freeMethods(rules).map((m) => METHOD_LABEL[m]).join(' or ') || 'no delivery method right now'}`;
+  if (!ctx.methodChecked && !freeMethods(rules).includes(ctx.method)) return `Free shipping is only by ${freeMethods(rules).map((m) => METHOD_LABEL[m]).join(' or ') || 'no delivery method right now'}`;
   if (rules.freeShippingStartsAt && now < rules.freeShippingStartsAt) return `Free shipping starts ${day(rules.freeShippingStartsAt)}`;
   if (rules.freeShippingEndsAt && now > rules.freeShippingEndsAt) return 'This free shipping offer has ended';
   const min = dec(rules.freeShippingMinOrderJmd);
@@ -258,8 +268,11 @@ export class FreeShippingUnfundedError extends HttpError {
  * free shipping and its business's offer is live, otherwise null. `rules`
  * may be missing where a listing was loaded without them.
  */
-export function freeShippingBadge(product: { offersFreeShipping?: boolean }, rules: Partial<FreeShippingRules> | undefined) {
+export function freeShippingBadge(product: { offersFreeShipping?: boolean; freeShippingOption?: string | null }, rules: Partial<FreeShippingRules> | undefined) {
   if (!product.offersFreeShipping || !rules || rules.freeShippingMethods === undefined) return null;
   const r = rules as FreeShippingRules;
-  return freeShippingLive(r) ? { terms: describeFreeShipping(r) } : null;
+  const option = product.freeShippingOption ?? null;
+  // An item with its own free shipper needs only the dates to be live.
+  const live = option ? freeShippingLive({ ...r, offersIsleDash: true, freeShippingMethods: ['ISLEDASH'] }) : freeShippingLive(r);
+  return live ? { terms: describeFreeShipping(r, option) } : null;
 }
