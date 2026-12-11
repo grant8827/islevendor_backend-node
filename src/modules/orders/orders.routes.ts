@@ -296,7 +296,7 @@ function freeBy(line: ResolvedLine, key: string): boolean {
 /** Why a free-shipping item doesn't ship free by `key`, when the reason is which shipper. */
 function wrongShipperReason(lines: ResolvedLine[], labelOf: (key: string) => string): string | null {
   const named = lines.find((l) => l.freeShipping && l.delivery.freeShippingOption);
-  if (named) return `Free shipping on ${named.title} is by ${labelOf(named.delivery.freeShippingOption!)}`;
+  if (named) return `${named.title} ships free only with ${labelOf(named.delivery.freeShippingOption!)}`;
   return null;
 }
 
@@ -660,7 +660,7 @@ function checkoutCouriers(db: Db, shipper: ResolvedLine['shipper']) {
   });
 }
 
-/** A shipper's name in a sentence ("Free shipping on X is by …"). */
+/** A shipper's name in a sentence ("X ships free only with …"). */
 const shipperLabel = (couriers: Pick<CourierProvider, 'id' | 'companyName'>[]) => (key: string) => {
   if (key === 'ISLEDASH') return 'IsleDash delivery';
   if (key === 'SELLER_DELIVERY') return "the seller's own delivery";
@@ -921,6 +921,8 @@ ordersRouter.get('/mine', requireAuth, async (req, res, next) => {
           quantity: o.quantity,
           totalPaidJmd: o.totalPaidJmd,
           deliveryMethod: o.deliveryMethod,
+          // The courier the seller sends it with (chosen by the buyer at checkout, or added by the seller).
+          courierName: o.deliveryMethod === 'SELLER_DELIVERY' ? o.courierName : null,
           isExpress: o.isExpress,
           deliveryAddress: o.deliveryAddress,
           shipmentNumber: o.shipmentNumber,

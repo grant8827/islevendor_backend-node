@@ -131,7 +131,7 @@ describe('item delivery choices', () => {
     const own = options.find((o: any) => o.method === 'SELLER_DELIVERY');
     assert.equal(own.feeJmd, '800.00', 'other shippers are at full price — the buyer may pay for one');
     assert.equal(own.freeShipping.applies, false);
-    assert.equal(own.freeShipping.reason, 'Free shipping on Kettle is by Knutsford Express');
+    assert.equal(own.freeShipping.reason, 'Kettle ships free only with Knutsford Express');
 
     const placed = await checkout([s.line(p.id)], s.key, `COURIER:${s.knutsford}`);
     assert.equal(placed.status, 201, JSON.stringify(placed.body));
