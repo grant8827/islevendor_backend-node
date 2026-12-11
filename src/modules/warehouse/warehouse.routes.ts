@@ -9,6 +9,7 @@ import { imageUrlSchema } from '../../lib/validation.js';
 import { productShippingSchema } from '../../lib/productShipping.js';
 import { assertLocationOf } from '../../lib/logistics.js';
 import { FREE_SHIPPING_POLICY_VERSION, freeShippingProductData, productFreeShippingSchema } from '../../lib/freeShipping.js';
+import { businessShippers, productDeliveryData, productDeliverySchema } from '../../lib/itemDelivery.js';
 import { recordAuditEvent } from '../../lib/audit.js';
 import { createWithGeneratedSku } from '../../lib/sku.js';
 import { computeAffiliatePricing } from '../../lib/pricing.js';
@@ -120,7 +121,7 @@ warehouseRouter.get('/vacancies', async (req, res, next) => {
   }
 });
 
-const createProductSchema = productShippingSchema.merge(productFreeShippingSchema).extend({
+const createProductSchema = productShippingSchema.merge(productFreeShippingSchema).merge(productDeliverySchema).extend({
   warehouseId: z.string().uuid(),
   title: z.string().min(1),
   description: z.string().optional(),
@@ -154,6 +155,7 @@ warehouseRouter.post('/products', requireAuth, requireRole(UserRole.WAREHOUSE, U
     // Free shipping commits the warehouse's money: owner and admins only.
     if (input.offersFreeShipping && access === 'STAFF') throw new HttpError(403, 'Only a warehouse admin can offer free shipping');
     const free = freeShippingProductData(input, null, req.user!.sub);
+    const delivery = productDeliveryData(input, null, await businessShippers({ warehouseId: warehouse.id }));
 
     const product = await createWithGeneratedSku(input.category, (sku) =>
       prisma.masterProduct.create({
@@ -179,6 +181,7 @@ warehouseRouter.post('/products', requireAuth, requireRole(UserRole.WAREHOUSE, U
           needsRefrigeration: input.needsRefrigeration ?? false,
           pickupLocationId: input.pickupLocationId ?? null,
           ...free.data,
+          ...delivery,
           imageUrl: input.images[0],
           images: input.images,
         },
@@ -201,7 +204,7 @@ async function assertProductAccess(productId: string, user: NonNullable<Request[
   return product;
 }
 
-const updateProductSchema = productShippingSchema.merge(productFreeShippingSchema).extend({
+const updateProductSchema = productShippingSchema.merge(productFreeShippingSchema).merge(productDeliverySchema).extend({
   title: z.string().min(1).optional(),
   description: z.string().nullable().optional(),
   category: z.string().min(1).optional(),
@@ -219,19 +222,23 @@ const updateProductSchema = productShippingSchema.merge(productFreeShippingSchem
 // are really the same "update this product" action.
 warehouseRouter.patch('/products/:id', requireAuth, requireRole(UserRole.WAREHOUSE, UserRole.ADMIN), async (req, res, next) => {
   try {
-    const { images, offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion, ...rest } = updateProductSchema.parse(req.body);
+    const { images, offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion, blockedDeliveryMethods, blockedCourierIds, freeShippingOption, ownDeliveryFeeJmd, ...rest } =
+      updateProductSchema.parse(req.body);
     const product = await assertProductAccess(String(req.params.id), req.user!);
     await assertLocationOf(rest.pickupLocationId, { warehouseId: product.warehouseId });
-    if (offersFreeShipping && !product.offersFreeShipping) {
+    // Which shipper the free shipping is by changes what the warehouse pays.
+    const changesFreeShipper = freeShippingOption !== undefined && (freeShippingOption ?? null) !== product.freeShippingOption && product.offersFreeShipping;
+    if ((offersFreeShipping && !product.offersFreeShipping) || changesFreeShipper) {
       // Free shipping commits the warehouse's money: owner and admins only.
       await assertWarehouseAccess(product.warehouseId, req.user!, { adminOnly: true });
     }
     const free = freeShippingProductData({ offersFreeShipping, freeShippingAcknowledged, freeShippingPolicyVersion }, product, req.user!.sub);
+    const delivery = productDeliveryData({ blockedDeliveryMethods, blockedCourierIds, freeShippingOption, ownDeliveryFeeJmd, offersFreeShipping }, product, await businessShippers({ warehouseId: product.warehouseId }));
 
     const updated = await prisma.masterProduct.update({
       where: { id: product.id },
       // imageUrl always mirrors images[0] — see schema.prisma comment.
-      data: { ...rest, ...free.data, ...(images ? { images, imageUrl: images[0] } : {}) },
+      data: { ...rest, ...free.data, ...delivery, ...(images ? { images, imageUrl: images[0] } : {}) },
     });
     if (free.enabled) {
       await recordAuditEvent(req, { action: 'product.free_shipping_enabled', targetType: 'master_product', targetId: product.id, metadata: { policyVersion: FREE_SHIPPING_POLICY_VERSION, warehouseId: product.warehouseId } });

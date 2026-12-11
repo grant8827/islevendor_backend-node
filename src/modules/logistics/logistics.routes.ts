@@ -7,6 +7,7 @@ import { HttpError } from '../../middleware/errorHandler.js';
 import { recordAuditEvent } from '../../lib/audit.js';
 import { loadBusiness } from '../shipping/shipping.routes.js';
 import { courierProviderSchema, courierQuote, packagingTemplateSchema, pickupLocationSchema, type Owner } from '../../lib/logistics.js';
+import { itemShippers } from '../../lib/itemDelivery.js';
 
 // A business's logistics settings (lib/logistics.ts): pickup locations,
 // packaging templates and its own couriers, under /api/logistics/:kind/:id.
@@ -154,6 +155,17 @@ logisticsRouter.post('/couriers/:rowId/quote', requireAuth, async (req, res, nex
     if (!courier) throw new HttpError(404, 'That courier wasn’t found');
     await loadBusiness(courier.shopId ? { kind: 'shop', id: courier.shopId } : { kind: 'warehouse', id: courier.warehouseId! }, req.user!);
     res.json(courierQuote(courier, job));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/logistics/:kind/:id/item-shippers — every way this business can
+// ship an item, for the Add/Edit Item form's "How this item can ship" and
+// "Free shipping with" (lib/itemDelivery.ts).
+logisticsRouter.get('/:kind/:id/item-shippers', requireAuth, async (req, res, next) => {
+  try {
+    res.json(await itemShippers(await ownerFor(req.params, req.user!, false)));
   } catch (err) {
     next(err);
   }

@@ -455,6 +455,18 @@ model MasterProduct {
   freeShippingAcknowledgedAt DateTime?        @map("free_shipping_acknowledged_at") @db.Timestamptz
   freeShippingAcknowledgedBy String?          @map("free_shipping_acknowledged_by") @db.Uuid
   freeShippingPolicyVersion  String?          @map("free_shipping_policy_version")
+  // Which of the business's ways of shipping this item may NOT use
+  // (lib/itemDelivery.ts): a fridge can't go by courier, a sofa can't be
+  // picked up. Empty lists: every way the business offers. New ways the
+  // business adds later are allowed until unticked.
+  blockedDeliveryMethods     DeliveryMethod[] @default([]) @map("blocked_delivery_methods")
+  blockedCourierIds          String[]         @default([]) @map("blocked_courier_ids") @db.Uuid
+  // Free shipping by one shipper only: ISLEDASH, SELLER_DELIVERY or
+  // COURIER:<CourierProvider.id>. Null: the business's free-shipping
+  // methods (Shipping tab) decide.
+  freeShippingOption         String?          @map("free_shipping_option")
+  // This item's own-delivery fee; null = the business's (lib/itemDelivery.ts).
+  ownDeliveryFeeJmd          Decimal?         @map("own_delivery_fee_jmd") @db.Decimal(12, 2)
   // imageUrl is always images[0] — kept as its own column so every existing
   // read site (ProductCard, cart, etc.) can keep reading a single field
   // without knowing about the gallery. images[] holds the full gallery,
@@ -723,42 +735,48 @@ model Shop {
 }
 
 model ShopProduct {
-  id                         String       @id @default(uuid()) @db.Uuid
-  shopId                     String       @map("shop_id") @db.Uuid
-  sku                        String       @unique
+  id                         String           @id @default(uuid()) @db.Uuid
+  shopId                     String           @map("shop_id") @db.Uuid
+  sku                        String           @unique
   title                      String
   description                String?
   category                   String
-  priceJmd                   Decimal      @map("price_jmd") @db.Decimal(12, 2)
-  discountPercent            Int          @default(0) @map("discount_percent")
-  isFeatured                 Boolean      @default(false) @map("is_featured")
-  stockQuantity              Int          @default(0) @map("stock_quantity")
+  priceJmd                   Decimal          @map("price_jmd") @db.Decimal(12, 2)
+  discountPercent            Int              @default(0) @map("discount_percent")
+  isFeatured                 Boolean          @default(false) @map("is_featured")
+  stockQuantity              Int              @default(0) @map("stock_quantity")
   // See MasterProduct.weightLb.
-  weightLb                   Decimal?     @map("weight_lb") @db.Decimal(7, 2)
+  weightLb                   Decimal?         @map("weight_lb") @db.Decimal(7, 2)
   // Shipping details (see lib/productShipping.ts), stored in pounds and
   // inches whatever unit the seller typed. Packaging weight is the box,
   // padding and wrap; dimensions are the packed outside size, used for
   // volumetric weight when the admin switches it on.
-  packagingWeightLb          Decimal?     @map("packaging_weight_lb") @db.Decimal(7, 2)
-  packageLengthIn            Decimal?     @map("package_length_in") @db.Decimal(7, 2)
-  packageWidthIn             Decimal?     @map("package_width_in") @db.Decimal(7, 2)
-  packageHeightIn            Decimal?     @map("package_height_in") @db.Decimal(7, 2)
-  packageType                PackageType? @map("package_type")
-  isFragile                  Boolean      @default(false) @map("is_fragile")
-  isPerishable               Boolean      @default(false) @map("is_perishable")
-  needsRefrigeration         Boolean      @default(false) @map("needs_refrigeration")
+  packagingWeightLb          Decimal?         @map("packaging_weight_lb") @db.Decimal(7, 2)
+  packageLengthIn            Decimal?         @map("package_length_in") @db.Decimal(7, 2)
+  packageWidthIn             Decimal?         @map("package_width_in") @db.Decimal(7, 2)
+  packageHeightIn            Decimal?         @map("package_height_in") @db.Decimal(7, 2)
+  packageType                PackageType?     @map("package_type")
+  isFragile                  Boolean          @default(false) @map("is_fragile")
+  isPerishable               Boolean          @default(false) @map("is_perishable")
+  needsRefrigeration         Boolean          @default(false) @map("needs_refrigeration")
   // The business pays this product's delivery (lib/freeShipping.ts). Turning
   // it on needs the business's acknowledgment of the free-shipping policy:
   // who, when, and which version of the wording they agreed to.
-  offersFreeShipping         Boolean      @default(false) @map("offers_free_shipping")
-  freeShippingAcknowledgedAt DateTime?    @map("free_shipping_acknowledged_at") @db.Timestamptz
-  freeShippingAcknowledgedBy String?      @map("free_shipping_acknowledged_by") @db.Uuid
-  freeShippingPolicyVersion  String?      @map("free_shipping_policy_version")
+  offersFreeShipping         Boolean          @default(false) @map("offers_free_shipping")
+  freeShippingAcknowledgedAt DateTime?        @map("free_shipping_acknowledged_at") @db.Timestamptz
+  freeShippingAcknowledgedBy String?          @map("free_shipping_acknowledged_by") @db.Uuid
+  freeShippingPolicyVersion  String?          @map("free_shipping_policy_version")
+  // See MasterProduct: the ways this item may not ship, and its free shipper.
+  blockedDeliveryMethods     DeliveryMethod[] @default([]) @map("blocked_delivery_methods")
+  blockedCourierIds          String[]         @default([]) @map("blocked_courier_ids") @db.Uuid
+  freeShippingOption         String?          @map("free_shipping_option")
+  // This item's own-delivery fee; null = the shop's (lib/itemDelivery.ts).
+  ownDeliveryFeeJmd          Decimal?         @map("own_delivery_fee_jmd") @db.Decimal(12, 2)
   // See MasterProduct.imageUrl/images for why both exist.
-  imageUrl                   String?      @map("image_url")
-  images                     String[]     @default([])
-  isActive                   Boolean      @default(true) @map("is_active")
-  createdAt                  DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  imageUrl                   String?          @map("image_url")
+  images                     String[]         @default([])
+  isActive                   Boolean          @default(true) @map("is_active")
+  createdAt                  DateTime         @default(now()) @map("created_at") @db.Timestamptz
 
   shop             Shop            @relation(fields: [shopId], references: [id], onDelete: Cascade)
   // Where it's collected from, when not the shop's default (PickupLocation).
@@ -1981,6 +1999,9 @@ model CourierProvider {
   instructions        String?
   isActive            Boolean           @default(true) @map("is_active")
   isDefault           Boolean           @default(false) @map("is_default")
+  // Buyers may choose it at checkout, at its rate (lib/itemDelivery.ts).
+  // Off until the business turns it on; never for CUSTOM (no price to show).
+  offeredAtCheckout   Boolean           @default(false) @map("offered_at_checkout")
   createdAt           DateTime          @default(now()) @map("created_at") @db.Timestamptz
   updatedAt           DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
 
