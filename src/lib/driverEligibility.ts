@@ -38,3 +38,16 @@ export async function isAcceptedByOrderSeller(
   });
   return accepted > 0;
 }
+
+/** What an offline driver is told: no offers, nothing on the job board, nothing to accept. */
+export const OFFLINE_MESSAGE = "You're offline — you won't get any jobs until you go online";
+
+/**
+ * Whether the driver has switched themselves online. Only the driver turns
+ * this on or off (an admin suspension also turns it off); nothing switches
+ * them offline on a timer, at logout or when the app closes.
+ */
+export async function isDriverOnline(driverUserId: string): Promise<boolean> {
+  const profile = await prisma.driverProfile.findUnique({ where: { userId: driverUserId }, select: { isOnline: true } });
+  return profile?.isOnline === true;
+}

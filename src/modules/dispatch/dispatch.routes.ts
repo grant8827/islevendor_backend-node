@@ -10,7 +10,7 @@ import { offerJobToDrivers, claimJobForDriver } from './dispatch.gateway.js';
 import { logTrackingEvent } from '../../lib/tracking.js';
 import { env } from '../../env.js';
 import { toOrderDto } from '../../lib/orderAccess.js';
-import { isAcceptedByOrderSeller, isEligibleDriver } from '../../lib/driverEligibility.js';
+import { isAcceptedByOrderSeller, isDriverOnline, isEligibleDriver, OFFLINE_MESSAGE } from '../../lib/driverEligibility.js';
 import { assertApprovedSeller } from '../../lib/eligibility.js';
 import { releaseEscrowForOrder } from '../ledger/ledger.service.js';
 import { ITEMS_IN_ORDER, toItemView } from '../../lib/orderItems.js';
@@ -18,6 +18,7 @@ import { consumePickupToken, issuePickupToken, verifyPickupToken } from '../../l
 import { checkDeliveryPhoto } from '../../lib/ocrClient.js';
 import { localUpload } from '../uploads/uploads.routes.js';
 import { driversForJob } from '../../lib/driverMatching.js';
+import { emailPickupToDrivers } from '../../lib/pickupEmail.js';
 import { driverFitProblem, needsOfOrder } from '../../lib/vehicleCapacity.js';
 import { userRoom } from '../../lib/sessions.js';
 import { recordAuditEvent } from '../../lib/audit.js';
@@ -159,6 +160,10 @@ export async function offerReadyOrder(order: Order): Promise<{ dispatched: boole
     return { dispatched: false, reason: 'None of your accepted drivers who can carry this are online within 10km — it stays on the IsleDash job board for them' };
   }
   await offerJobToDrivers(getSocketServer(), order.id, driverIds, { express: order.isExpress });
+  // The same drivers get an email with the details; they take the job by
+  // logging in. Not awaited: the seller shouldn't wait on a mail server.
+  const window = order.pickupWindowStart && order.pickupWindowEnd ? windowText(order.pickupWindowStart, order.pickupWindowEnd) : null;
+  void emailPickupToDrivers(order, driverIds, point, window);
   return { dispatched: true, offeredTo: driverIds };
 }
 
@@ -443,6 +448,8 @@ const JOB_BOARD_LIMIT = 50;
 dispatchRouter.get('/jobs', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
   try {
     if (!(await isEligibleDriver(req.user!))) throw new HttpError(403, 'Your driver account is not approved for deliveries yet');
+    // Offline drivers get no jobs at all — not even on the board.
+    if (!(await isDriverOnline(req.user!.sub))) return res.json({ jobs: [], offline: true, note: OFFLINE_MESSAGE });
     const profile = await prisma.driverProfile.findUniqueOrThrow({ where: { userId: req.user!.sub }, select: { id: true } });
     const accepted = await prisma.deliveryApplication.findMany({ where: { driverId: profile.id, status: 'APPROVED' }, select: { shopId: true, warehouseId: true } });
     const shopIds = accepted.flatMap((a) => (a.shopId ? [a.shopId] : []));
@@ -524,6 +531,7 @@ async function assertCanTake(driverUserId: string, order: Order) {
 dispatchRouter.post('/orders/:id/accept', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
   try {
     if (!(await isEligibleDriver(req.user!))) throw new HttpError(403, 'Your driver account is not approved for deliveries yet');
+    if (!(await isDriverOnline(req.user!.sub))) throw new HttpError(409, `${OFFLINE_MESSAGE}. Go online, then take the job.`);
     const order = await prisma.order.findUnique({ where: { id: String(req.params.id) } });
     if (!order) throw new HttpError(404, 'Order not found');
     await assertCanTake(req.user!.sub, order);

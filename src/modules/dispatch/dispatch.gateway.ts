@@ -5,7 +5,7 @@ import { verifyAuthToken, type AuthTokenPayload } from '../../middleware/auth.js
 import { userRoom } from '../../lib/sessions.js';
 import { logTrackingEvent } from '../../lib/tracking.js';
 import { resolveWarehouseAccess } from '../../lib/warehouseAccess.js';
-import { isEligibleDriver } from '../../lib/driverEligibility.js';
+import { isDriverOnline, isEligibleDriver } from '../../lib/driverEligibility.js';
 import { driverFitProblem, needsOfOrder } from '../../lib/vehicleCapacity.js';
 
 const JOB_OFFER_TTL_SECONDS = 30;
@@ -93,10 +93,19 @@ export function registerDispatchGateway(io: Server) {
       `;
     });
 
-    socket.on('driver:online', async (isOnline: boolean) => {
-      if (user.role !== 'DRIVER') return;
-      await prisma.driverProfile.update({ where: { userId: user.sub }, data: { isOnline } });
-      if (!isOnline) await redis.zrem(DRIVER_GEO_KEY, user.sub);
+    // Only the driver switches this, either way; it stays as they left it
+    // across logouts and closed apps. The optional ack says it's saved, so
+    // the job board can be reloaded straight after.
+    socket.on('driver:online', async (isOnline: boolean, ack?: (ok: boolean) => void) => {
+      if (user.role !== 'DRIVER') return typeof ack === 'function' ? ack(false) : undefined;
+      try {
+        await prisma.driverProfile.update({ where: { userId: user.sub }, data: { isOnline: isOnline === true } });
+        if (isOnline !== true) await redis.zrem(DRIVER_GEO_KEY, user.sub);
+        if (typeof ack === 'function') ack(true);
+      } catch (err) {
+        console.error('[dispatch] driver:online failed', err);
+        if (typeof ack === 'function') ack(false);
+      }
     });
 
     // Driver taps "Accept" on a JOB_OFFER push. The order was broadcast to
@@ -106,7 +115,7 @@ export function registerDispatchGateway(io: Server) {
       const orderId = payload?.orderId;
       if (!isUuid(orderId)) return;
       try {
-        // Three gates before the race-decider: an approved driver, who this
+        // Gates before the race-decider: an approved, online driver, who this
         // order was actually offered to, while that offer is still open (the
         // Redis set expires with it). Without them any logged-in socket that
         // knew an order id could make itself that order's driver.
@@ -114,6 +123,8 @@ export function registerDispatchGateway(io: Server) {
         const allowed =
           !!order &&
           (await isEligibleDriver(user)) &&
+          // Went offline after the offer arrived: no job.
+          (await isDriverOnline(user.sub)) &&
           (await redis.sismember(offeredDriversKey(orderId), user.sub)) === 1 &&
           // The offer only went to vehicles that fit, but the driver may have
           // changed their vehicle since.

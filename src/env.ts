@@ -83,6 +83,16 @@ const envSchema = z.object({
   // Shared secret between this backend and IsleVendor Pay, both directions.
   // While set, IsleVendor Pay can report payment outcomes here.
   ISLEVENDOR_PAY_SERVICE_TOKEN: optionalString(z.string().min(32, 'ISLEVENDOR_PAY_SERVICE_TOKEN must be at least 32 characters')),
+  // Email through an SMTP server (lib/mail.ts), e.g. Mailtrap's
+  // live.smtp.mailtrap.io. Unset: no emails are sent and nothing else stops.
+  SMTP_HOST: optionalString(z.string()),
+  // 587 / 2525 / 25 use STARTTLS; 465 is TLS from the start. TLS is required either way.
+  SMTP_PORT: z.coerce.number().int().default(587),
+  SMTP_USER: optionalString(z.string()),
+  SMTP_PASS: optionalString(z.string()),
+  // Who emails come from, on a domain the mail provider has verified,
+  // e.g. "IsleDash <no-reply@islevendor.com>".
+  MAIL_FROM: optionalString(z.string()),
   AI_SERVICE_URL: z.string().default('http://localhost:8001'),
 });
 
@@ -135,6 +145,10 @@ if (candidate.WIPAY_PAYMENT_URL && new URL(candidate.WIPAY_PAYMENT_URL).hostname
 
 if (candidate.PAYMENTS_PROVIDER === 'islevendor-pay' && (!candidate.ISLEVENDOR_PAY_INTERNAL_URL || !candidate.ISLEVENDOR_PAY_SERVICE_TOKEN)) {
   safetyErrors.push('PAYMENTS_PROVIDER=islevendor-pay requires ISLEVENDOR_PAY_INTERNAL_URL and ISLEVENDOR_PAY_SERVICE_TOKEN');
+}
+
+if (candidate.SMTP_HOST && (!candidate.SMTP_USER || !candidate.SMTP_PASS || !candidate.MAIL_FROM)) {
+  safetyErrors.push('SMTP_HOST is set, so SMTP_USER, SMTP_PASS and MAIL_FROM are needed too');
 }
 
 if (safetyErrors.length > 0) {
