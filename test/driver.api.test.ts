@@ -139,11 +139,24 @@ describe('driver app API', () => {
   });
 
   it('takes a location only while the driver is working', async () => {
-    const idle = await createDriver();
+    const idle = await createDriver({ isOnline: false });
     const res = await call('POST', '/driver/location', idle, { latitude: 18, longitude: -76.8 });
     assert.equal(res.status, 409);
     await prisma.driverProfile.update({ where: { userId: idle.id }, data: { isOnline: true } });
     assert.equal((await call('POST', '/driver/location', idle, { latitude: 18, longitude: -76.8 })).status, 204);
+  });
+
+  it('gives an offline driver no jobs: an empty board and nothing to accept', async () => {
+    const offline = await createDriver({ isOnline: false });
+    const board = await call('GET', '/driver/deliveries/available', offline);
+    assert.equal(board.status, 200);
+    assert.deepEqual(board.body.jobs, []);
+    assert.equal(board.body.offline, true);
+    const accept = await call('POST', `/driver/deliveries/${randomUUID()}/accept`, offline);
+    assert.equal(accept.status, 409);
+    assert.match(accept.body.error, /offline/i);
+    await prisma.driverProfile.update({ where: { userId: offline.id }, data: { isOnline: true } });
+    assert.equal((await call('GET', '/driver/deliveries/available', offline)).body.offline, undefined);
   });
 
   it('keeps a suspended driver off jobs', async () => {

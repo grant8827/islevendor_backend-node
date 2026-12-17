@@ -56,13 +56,16 @@ export async function acceptDriver(driver: TestUser, business: { warehouseId: st
   await prisma.deliveryApplication.create({ data: { driverId: profile.id, status: 'APPROVED', decidedAt: new Date(), ...business } });
 }
 
-export async function createDriver(opts: { isKycApproved?: boolean; applicantStatus?: 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED' } = {}) {
+// Online unless a test says otherwise: an offline driver gets no jobs. With
+// no location set, they're still never sent a live offer.
+export async function createDriver(opts: { isKycApproved?: boolean; applicantStatus?: 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED'; isOnline?: boolean } = {}) {
   const user = await createUser('DRIVER');
   await prisma.driverProfile.create({
     data: {
       userId: user.id,
       isKycApproved: opts.isKycApproved ?? true,
       applicantStatus: opts.applicantStatus ?? 'APPROVED',
+      isOnline: opts.isOnline ?? true,
     },
   });
   return user;

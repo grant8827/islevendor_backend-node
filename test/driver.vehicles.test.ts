@@ -78,10 +78,10 @@ describe('Drivers, vehicles, failed deliveries and Express (API)', () => {
 
   const call = (method: string, path: string, user?: TestUser, body?: unknown) => api(server, path, { method, token: user?.token, body });
 
-  /** An approved driver with this vehicle, accepted by the business, optionally online at the business. */
+  /** An approved, online driver with this vehicle, accepted by the business, optionally located at the business (so live offers reach them). */
   async function driverWith(vehicleType: string | null, business: { warehouseId: string } | { shopId: string } = { warehouseId }, online = false) {
     const driver = await createDriver();
-    await prisma.driverProfile.update({ where: { userId: driver.id }, data: { vehicleType: vehicleType as never, isOnline: online } });
+    await prisma.driverProfile.update({ where: { userId: driver.id }, data: { vehicleType: vehicleType as never } });
     if (online) {
       await prisma.$executeRaw`UPDATE driver_profiles SET current_location = ST_SetSRID(ST_MakePoint(${KINGSTON.lng}, ${KINGSTON.lat}), 4326) WHERE user_id = ${driver.id}::uuid`;
     }
