@@ -263,7 +263,7 @@ describe('shipment packages', () => {
     assert.match(reused.body.error, /already used/);
   });
 
-  it('locks the code after five wrong tries until IsleVendor resets it', async () => {
+  it('locks the code after five wrong tries until it’s reset', async () => {
     const { orderId, labels } = await pickedUpOrder();
     for (const l of labels) await scan(driver, l.code);
     const { code } = await codeOf(orderId);
@@ -281,6 +281,37 @@ describe('shipment packages', () => {
     assert.notEqual(fresh.code, code, 'a new code');
     assert.equal((await verify(code)).status, 400, 'the old code no longer works');
     assert.equal((await verify(fresh.code)).body.verified, true);
+  });
+
+  it('has the driver call the vendor, who resets a locked code', async () => {
+    const { orderId, labels } = await pickedUpOrder();
+    for (const l of labels) await scan(driver, l.code);
+    const { code } = await codeOf(orderId);
+    const wrong = code === '000000' ? '111111' : '000000';
+    const verify = (c: string) => call('POST', `/dispatch/orders/${orderId}/verify-code`, driver, { code: c });
+    const reset = (u: TestUser) => call('POST', `/dispatch/orders/${orderId}/delivery-code/reset`, u);
+
+    assert.equal((await reset(owner)).status, 409, 'nothing to reset until it locks');
+    for (let i = 0; i < 4; i++) await verify(wrong);
+    const locked = await verify(wrong);
+    assert.equal(locked.status, 423);
+    assert.match(locked.body.error, /Call .* to reset it/);
+    assert.equal((await call('GET', `/driver/deliveries/${orderId}`, driver)).body.vendor.phone, '8760000000', 'the driver gets the vendor’s number');
+
+    // The vendor sees it's locked (never the code) and resets it; nobody else can.
+    const view = (await call('GET', `/dispatch/orders/${orderId}/packages`, owner)).body;
+    assert.equal(view.deliveryCode.locked, true);
+    assert.equal(view.deliveryCode.code, undefined);
+    assert.equal((await reset(driver)).status, 403);
+    assert.equal((await reset(await createUser('STORE'))).status, 404, 'another shop');
+    const done = await reset(owner);
+    assert.equal(done.status, 200, JSON.stringify(done.body));
+    assert.equal(done.body.code, undefined, 'the vendor never sees the code');
+    assert.ok(await prisma.auditEvent.findFirst({ where: { action: 'delivery.code_reset', targetId: orderId, metadata: { path: ['by'], equals: 'VENDOR' } } }));
+
+    const fresh = await codeOf(orderId);
+    assert.notEqual(fresh.code, code);
+    assert.equal((await verify(fresh.code)).body.verified, true, 'the driver carries on with the new code');
   });
 
   it('has the driver finish one customer’s delivery before starting the next', async () => {

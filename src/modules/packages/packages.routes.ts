@@ -15,7 +15,7 @@ import { ITEMS_IN_ORDER, toItemView } from '../../lib/orderItems.js';
 import { claimJobForDriver } from '../dispatch/dispatch.gateway.js';
 import { loadOrderForSeller } from '../dispatch/dispatch.routes.js';
 import { releaseEscrowForOrder } from '../ledger/ledger.service.js';
-import { codeMatches, issueDeliveryCode, MAX_CODE_ATTEMPTS, RESEND_INTERVAL_SECONDS, sendDeliveryCode } from '../../lib/deliveryCode.js';
+import { codeMatches, issueDeliveryCode, lockedMessage, MAX_CODE_ATTEMPTS, RESEND_INTERVAL_SECONDS, sendDeliveryCode, vendorContact } from '../../lib/deliveryCode.js';
 import crypto from 'node:crypto';
 import {
   assertAll,
@@ -98,8 +98,9 @@ async function shipmentView(order: Order, access: OrderAccess) {
     driver: await driverCard(order, access),
     // Whether there's a delivery receipt yet.
     hasProof: Boolean(await prisma.deliveryProof.count({ where: { orderId: order.id } })),
-    // The delivery code's state — never the code — for IsleVendor.
-    ...(access === 'ADMIN' && {
+    // The delivery code's state — never the code — for IsleVendor and the
+    // vendor, who resets it after a lock.
+    ...(seller && {
       deliveryCode: order.deliveryCodeVersion
         ? { attempts: order.deliveryCodeAttempts, locked: Boolean(order.deliveryCodeLockedAt), verified: Boolean(order.deliveryCodeVerifiedAt), sentAt: order.deliveryCodeSentAt }
         : null,
@@ -690,14 +691,14 @@ async function orderAtDoor(orderId: string, driverId: string) {
 const verifyCodeSchema = z.object({ code: z.string().trim().regex(/^\d{6}$/, 'The code is 6 digits') });
 
 // POST /api/dispatch/orders/:id/verify-code — the driver types in the code
-// the customer gives them. Five wrong tries lock it until IsleVendor resets
-// it; every miss is counted in one atomic step, so tries can't race past it.
+// the customer gives them. Five wrong tries lock it until the vendor (or
+// IsleVendor) resets it; every miss is counted in one atomic step, so tries can't race past it.
 packagesRouter.post('/dispatch/orders/:id/verify-code', requireAuth, requireRole(UserRole.DRIVER), async (req, res, next) => {
   try {
     const { code } = verifyCodeSchema.parse(req.body ?? {});
     const { order } = await orderAtDoor(String(req.params.id), req.user!.sub);
     if (order.deliveryCodeVerifiedAt) return res.json({ verified: true });
-    if (order.deliveryCodeLockedAt) throw new HttpError(423, 'Too many wrong codes — the code is locked. Call IsleVendor, or report a failed delivery.');
+    if (order.deliveryCodeLockedAt) throw new HttpError(423, lockedMessage(await vendorContact(order)));
 
     if (codeMatches(order, code)) {
       await prisma.$transaction(async (tx) => {
@@ -721,7 +722,7 @@ packagesRouter.post('/dispatch/orders/:id/verify-code', requireAuth, requireRole
         });
         emitPackages(order, { codeLocked: true });
       }
-      throw new HttpError(423, 'Too many wrong codes — the code is locked. Call IsleVendor, or report a failed delivery.');
+      throw new HttpError(423, lockedMessage(await vendorContact(order)));
     }
     const left = MAX_CODE_ATTEMPTS - after.deliveryCodeAttempts;
     throw new HttpError(400, `That code isn't right — ${left} ${left === 1 ? 'try' : 'tries'} left`);
@@ -910,7 +911,7 @@ packagesRouter.post('/dispatch/orders/:id/delivery-code/resend', requireAuth, as
     const { order, access } = await assertOrderAccess(String(req.params.id), req.user!);
     if (access !== 'CUSTOMER') throw new HttpError(404, 'Order not found');
     if (order.status !== 'PICKED_UP' || order.deliveryCodeVersion === 0) throw new HttpError(409, 'There’s no delivery code for this order right now');
-    if (order.deliveryCodeLockedAt) throw new HttpError(423, 'The code is locked after too many wrong tries — contact IsleVendor');
+    if (order.deliveryCodeLockedAt) throw new HttpError(423, 'The code is locked after too many wrong tries — the seller will send you a new one');
     if (order.deliveryCodeSentAt && Date.now() - order.deliveryCodeSentAt.getTime() < RESEND_INTERVAL_SECONDS * 1000) {
       throw new HttpError(429, 'Wait a minute before asking again');
     }
@@ -920,25 +921,56 @@ packagesRouter.post('/dispatch/orders/:id/delivery-code/resend', requireAuth, as
   }
 });
 
-// POST /api/admin/orders/:id/delivery-code/reset — after a lock, or a code
-// the customer says they never got: a new code (the old one stops working),
-// tries back to zero, sent to the customer. The reason goes in the audit log.
+/**
+ * A new code (the old one stops working), tries back to zero, sent to the
+ * customer. Nobody but the customer ever sees it — the driver asks them again.
+ */
+async function resetDeliveryCode(req: Parameters<typeof recordAuditEvent>[0], order: Order, by: 'VENDOR' | 'ADMIN', reason: string | null) {
+  await prisma.$transaction(async (tx) => {
+    await tx.order.update({
+      where: { id: order.id },
+      data: { deliveryCodeVersion: { increment: 1 }, deliveryCodeAttempts: 0, deliveryCodeLockedAt: null, deliveryCodeVerifiedAt: null, deliveryCodeIssuedAt: new Date() },
+    });
+    await recordAuditEvent(req, { action: 'delivery.code_reset', targetType: 'Order', targetId: order.id, metadata: { by, ...(reason && { reason }), previousAttempts: order.deliveryCodeAttempts, wasLocked: Boolean(order.deliveryCodeLockedAt) } }, tx);
+    await logTrackingEvent(tx, order.id, 'PICKED_UP', { note: by === 'VENDOR' ? 'The seller sent the customer a new delivery code' : 'IsleVendor sent the customer a new delivery code', postedBy: req.user!.sub });
+  });
+  const { texted } = await sendDeliveryCode(order.id);
+  emitPackages(order);
+  // The driver's screen can try again straight away.
+  if (order.driverId) {
+    try {
+      getSocketServer().to(userRoom(order.driverId)).emit('DELIVERY_CODE_RESET', { orderId: order.id });
+    } catch {
+      // No socket server — the driver just tries the new code.
+    }
+  }
+  return { reset: true, texted };
+}
+
+// POST /api/dispatch/orders/:id/delivery-code/reset — the vendor that packed
+// the order (shop owner, or warehouse owner/staff), after the driver called
+// them about a locked code. Only once it's locked.
+packagesRouter.post('/dispatch/orders/:id/delivery-code/reset', requireAuth, requireRole(...SELLER_ROLES), async (req, res, next) => {
+  try {
+    const { order, access } = await assertOrderAccess(String(req.params.id), req.user!);
+    if (access !== 'SHOP' && access !== 'WAREHOUSE' && access !== 'ADMIN') throw new HttpError(404, 'Order not found');
+    if (order.status !== 'PICKED_UP' || order.deliveryCodeVersion === 0) throw new HttpError(409, 'This order has no delivery code to reset');
+    if (!order.deliveryCodeLockedAt) throw new HttpError(409, 'The code isn’t locked — the customer can find it on their order page');
+    res.json(await resetDeliveryCode(req, order, access === 'ADMIN' ? 'ADMIN' : 'VENDOR', null));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/admin/orders/:id/delivery-code/reset — IsleVendor, any time while
+// out for delivery (also a code the customer says they never got). The
+// reason goes in the audit log.
 packagesRouter.post('/admin/orders/:id/delivery-code/reset', requireAuth, requireRole(UserRole.ADMIN), async (req, res, next) => {
   try {
     const { reason } = adminReasonSchema.parse(req.body ?? {});
     const { order } = await assertOrderAccess(String(req.params.id), req.user!);
     if (order.status !== 'PICKED_UP' || order.deliveryCodeVersion === 0) throw new HttpError(409, 'This order has no delivery code to reset');
-    await prisma.$transaction(async (tx) => {
-      await tx.order.update({
-        where: { id: order.id },
-        data: { deliveryCodeVersion: { increment: 1 }, deliveryCodeAttempts: 0, deliveryCodeLockedAt: null, deliveryCodeVerifiedAt: null, deliveryCodeIssuedAt: new Date() },
-      });
-      await recordAuditEvent(req, { action: 'delivery.code_reset', targetType: 'Order', targetId: order.id, metadata: { reason, previousAttempts: order.deliveryCodeAttempts, wasLocked: Boolean(order.deliveryCodeLockedAt) } }, tx);
-      await logTrackingEvent(tx, order.id, 'PICKED_UP', { note: 'IsleVendor sent the customer a new delivery code', postedBy: req.user!.sub });
-    });
-    const { texted } = await sendDeliveryCode(order.id);
-    emitPackages(order);
-    res.json({ reset: true, texted });
+    res.json(await resetDeliveryCode(req, order, 'ADMIN', reason));
   } catch (err) {
     next(err);
   }

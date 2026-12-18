@@ -17,6 +17,7 @@ import { driversRouter } from '../drivers/drivers.routes.js';
 import { ledgerRouter } from '../ledger/ledger.routes.js';
 import { driverApiSpec } from './openapi.js';
 import { driverSelfRouter } from './driverSelf.js';
+import { vendorContact } from '../../lib/deliveryCode.js';
 
 // The IsleDash driver app's API (/api/driver), as the epic lists it
 // (story 51). Most endpoints are the website's own, under the names the app
@@ -63,6 +64,8 @@ driverApiRouter.get('/deliveries/:id', requireAuth, requireRole(UserRole.DRIVER)
       pickupWindow: order.pickupWindowStart ? { start: order.pickupWindowStart, end: order.pickupWindowEnd } : null,
       packages: packages.map((p) => packageView(p, 'DRIVER')),
       deliveryCode: { required: order.deliveryCodeVersion > 0, verified: Boolean(order.deliveryCodeVerifiedAt), locked: Boolean(order.deliveryCodeLockedAt) },
+      // Who to call when the code locks: they reset it.
+      vendor: await vendorContact(order),
       deliveryAttempts: order.deliveryAttempts,
     });
   } catch (err) {
