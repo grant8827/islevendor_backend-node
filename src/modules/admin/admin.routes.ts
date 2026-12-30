@@ -17,6 +17,7 @@ import { approvePayout, checkWiPayPayout, settlePayout, submitPayoutToWiPay, wit
 import { missingForAutomaticPayout, revealForPayout } from '../../lib/payoutAccounts.js';
 import { registerPayRoutes, FINANCIAL_AUDIT_FILTER } from './pay.routes.js';
 import { registerHeroSlideRoutes } from '../heroSlides/heroSlides.routes.js';
+import { registerDocumentRenewalRoutes } from '../documents/documents.routes.js';
 import { disconnectUserSockets, revokeUserSessions } from '../../lib/sessions.js';
 
 // The superadmin console's API (frontend: pages/admin). Mostly read-side so
@@ -26,6 +27,7 @@ export const adminRouter = Router();
 
 // Every route below requires a signed-in, *current* administrator.
 adminRouter.use(requireAuth, requireCurrentAdmin);
+registerDocumentRenewalRoutes(adminRouter);
 
 const PAGE_SIZE = 50;
 const pageSchema = z.coerce.number().int().min(1).max(10_000).default(1);
@@ -35,16 +37,18 @@ const pageSchema = z.coerce.number().int().min(1).max(10_000).default(1);
 adminRouter.get('/overview', async (_req, res, next) => {
   try {
     const pending = { applicantStatus: ApplicantStatus.PENDING_REVIEW };
-    const [warehouses, resellers, vendors, drivers, usersByRole, ordersByStatus] = await Promise.all([
+    const [warehouses, resellers, vendors, drivers, usersByRole, ordersByStatus, documentRenewals] = await Promise.all([
       prisma.warehouse.count({ where: pending }),
       prisma.resellerStore.count({ where: { ...pending, houseWarehouseId: null } }),
       prisma.shop.count({ where: pending }),
       prisma.driverProfile.count({ where: pending }),
       prisma.user.groupBy({ by: ['role'], _count: true }),
       prisma.order.groupBy({ by: ['status'], _count: true }),
+      prisma.documentRenewal.count({ where: { status: 'PENDING' } }),
     ]);
     res.json({
       pendingApplicants: { warehouse: warehouses, reseller: resellers, 'small-vendor': vendors, driver: drivers },
+      documentRenewals,
       usersByRole: Object.fromEntries(usersByRole.map((row) => [row.role, row._count])),
       ordersByStatus: Object.fromEntries(ordersByStatus.map((row) => [row.status, row._count])),
     });

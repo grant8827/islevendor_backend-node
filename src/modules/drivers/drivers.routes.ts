@@ -21,6 +21,7 @@ interface DocumentAlert {
   expiryDate: string; // ISO date
   daysUntilExpiry: number; // negative once the document has expired
   isExpired: boolean;
+  renewalPending: boolean; // a new copy is waiting for an admin
 }
 
 const DOCUMENTS: { type: DriverDocumentType; label: string; expiryField: 'licenseExpiry' | 'insuranceCertExpiry' | 'registrationCertExpiry' }[] = [
@@ -49,10 +50,14 @@ driversRouter.get('/me/document-alerts', requireAuth, requireRole(UserRole.DRIVE
   try {
     const driver = await prisma.driverProfile.findUnique({
       where: { userId: req.user!.sub },
-      select: { licenseExpiry: true, insuranceCertExpiry: true, registrationCertExpiry: true },
+      select: { id: true, licenseExpiry: true, insuranceCertExpiry: true, registrationCertExpiry: true },
     });
     if (!driver) return res.json({ alerts: [] });
 
+    const waiting = await prisma.documentRenewal.findMany({
+      where: { applicantType: 'driver', applicantId: driver.id, status: 'PENDING' },
+      select: { kind: true },
+    });
     const today = new Date();
     const alerts: DocumentAlert[] = [];
 
@@ -68,6 +73,7 @@ driversRouter.get('/me/document-alerts', requireAuth, requireRole(UserRole.DRIVE
           expiryDate: expiry.toISOString().slice(0, 10),
           daysUntilExpiry,
           isExpired: daysUntilExpiry < 0,
+          renewalPending: waiting.some((w) => w.kind === doc.type),
         });
       }
     }

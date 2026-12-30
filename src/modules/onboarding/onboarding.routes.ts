@@ -9,7 +9,7 @@ import { kycUpload } from '../uploads/uploads.routes.js';
 import { trnSchema } from '../../lib/trn.js';
 import { PARISHES, type Parish } from '../../lib/parishes.js';
 import { verifyKycDocument, type DocumentExpectations, type KycDocumentType, type DocumentCheckResult } from '../../lib/ocrClient.js';
-import { DOCUMENT_LABELS, problemsFor } from '../../lib/documentRecheck.js';
+import { DOCUMENT_LABELS, problemsFor } from '../../lib/applicantDocuments.js';
 import { recordAuditEvent } from '../../lib/audit.js';
 import { SIGN_UP_VEHICLE_TYPES } from '../../lib/vehicleCapacity.js';
 import {
@@ -585,8 +585,10 @@ onboardingRouter.get('/documents/view/:token', async (req, res, next) => {
     const claims = verifyDocumentLink(String(req.params.token));
     if (!claims) throw new HttpError(403, 'This document link is invalid or has expired');
 
-    const references = await loadDocumentReferences(claims.type, claims.id);
-    const stored = resolveStoredDocument(references?.[claims.kind] ?? null);
+    const reference = claims.renewalId
+      ? (await prisma.documentRenewal.findUnique({ where: { id: claims.renewalId } }))?.reference
+      : (await loadDocumentReferences(claims.type, claims.id))?.[claims.kind];
+    const stored = resolveStoredDocument(reference ?? null);
     if (!stored) throw new HttpError(404, 'No document on file');
 
     res.sendFile(

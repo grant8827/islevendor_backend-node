@@ -1510,6 +1510,43 @@ model AuditEvent {
   @@map("audit_events")
 }
 
+enum DocumentRenewalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  // The owner sent another copy before this one was looked at.
+  REPLACED
+}
+
+// A new copy of a sign-up document (renewed, or asked for again), waiting
+// for an admin (modules/documents). The one on file stays until this is
+// approved. (applicantType, applicantId, kind) address a document as in
+// lib/kycDocuments.ts. At most one PENDING per document: a partial unique
+// index, in the migration.
+model DocumentRenewal {
+  id                 String                     @id @default(uuid()) @db.Uuid
+  applicantType      String                     @map("applicant_type")
+  applicantId        String                     @map("applicant_id") @db.Uuid
+  kind               String
+  // Cleared once decided: the file is then the one on file, or deleted.
+  reference          String?
+  status             DocumentRenewalStatus      @default(PENDING)
+  verificationStatus DocumentVerificationStatus @map("verification_status")
+  holderName         String?                    @map("holder_name")
+  expiry             DateTime?                  @db.Date
+  issuedOn           DateTime?                  @map("issued_on") @db.Date
+  problems           String[]                   @default([])
+  uploadedBy         String?                    @map("uploaded_by") @db.Uuid
+  createdAt          DateTime                   @default(now()) @map("created_at") @db.Timestamptz
+  decidedAt          DateTime?                  @map("decided_at") @db.Timestamptz
+  decidedBy          String?                    @map("decided_by") @db.Uuid
+  reason             String?
+
+  @@index([status, createdAt])
+  @@index([applicantType, applicantId, kind])
+  @@map("document_renewals")
+}
+
 // Platform-wide settings an IsleVendor admin manages. A single row, id
 // "default" (see lib/platformSettings.ts, which falls back to the same
 // defaults if it's ever missing).
