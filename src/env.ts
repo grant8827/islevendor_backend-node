@@ -50,6 +50,10 @@ const envSchema = z.object({
   ENABLE_INTERNAL_REFUNDS: booleanFromEnv,
   ENABLE_ESCROW_RELEASE: booleanFromEnv,
   SERVE_PUBLIC_UPLOADS: booleanFromEnv,
+  // Folder for uploaded files. On a host that rebuilds the disk on every
+  // deploy (Railway) this must be a permanent volume's mount path, or
+  // uploads are lost. Unset: uploads/ and private-kyc/ in this project.
+  STORAGE_DIR: optionalString(z.string().startsWith('/')),
   // Encrypts bank account and ID numbers at rest (lib/crypto.ts): 32 random
   // bytes, base64. Without it, payout details can't be saved.
   PAYOUT_DATA_KEY: optionalString(

@@ -1,16 +1,22 @@
+import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import multer from 'multer';
+import { env } from '../../env.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { HttpError } from '../../middleware/errorHandler.js';
 
 export const uploadsRouter = Router();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const UPLOADS_DIR = path.resolve(__dirname, '../../../uploads');
-export const PRIVATE_KYC_DIR = path.resolve(__dirname, '../../../private-kyc');
+const STORAGE_DIR = env.STORAGE_DIR ?? path.resolve(__dirname, '../../..');
+// Two separate folders: only UPLOADS_DIR is ever served publicly (app.ts).
+export const UPLOADS_DIR = path.join(STORAGE_DIR, 'uploads');
+export const PRIVATE_KYC_DIR = path.join(STORAGE_DIR, 'private-kyc');
+// A new volume starts out empty.
+for (const dir of [UPLOADS_DIR, PRIVATE_KYC_DIR]) mkdirSync(dir, { recursive: true });
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 // KYC/verification documents (COCJ registration, TRN card, proof of address,
@@ -19,22 +25,26 @@ const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'im
 const ALLOWED_KYC_MIME_TYPES = new Set([...ALLOWED_MIME_TYPES, 'application/pdf']);
 const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5MB
 
-// Local-disk public product storage for development. Production still needs a
-// dedicated public-media object store.
+// The extension comes from the accepted file type, never from the uploader's
+// filename: a file is served by its extension, so "photo.html" sent as an
+// image would otherwise be served as a web page from this API's domain.
+const EXTENSIONS: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'application/pdf': '.pdf',
+};
+const storedName = (file: Express.Multer.File) => `${randomUUID()}${EXTENSIONS[file.mimetype]}`;
+
 const publicStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase() || '.jpg';
-    cb(null, `${randomUUID()}${ext}`);
-  },
+  filename: (_req, file, cb) => cb(null, storedName(file)),
 });
 
 const privateKycStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, PRIVATE_KYC_DIR),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase() || '.jpg';
-    cb(null, `${randomUUID()}${ext}`);
-  },
+  filename: (_req, file, cb) => cb(null, storedName(file)),
 });
 
 const IMAGE_TYPES_BY_EXTENSION: Record<string, string> = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif' };
