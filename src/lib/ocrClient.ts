@@ -32,12 +32,24 @@ export interface DocumentExpectations {
   address?: string;
 }
 
+/** The problem recorded for a document nobody could check. lib/documentRecheck.ts looks for it and tries again. */
+export const CHECK_UNAVAILABLE = 'The document check service was unavailable';
+
+// Long enough for three large phone photos read one after another; past this
+// the sign-up goes ahead and the document is checked later.
+const DOCUMENT_CHECK_TIMEOUT_MS = 60_000;
+
+// The service answering 500 means it choked on this particular file; trying
+// the same file again won't help. These mean it isn't there or isn't ready
+// (Railway answers 404 for a service that isn't running).
+const UNAVAILABLE_STATUSES = new Set([404, 429, 502, 503, 504]);
+
 // Used when the FastAPI OCR service can't be reached, times out, or returns
 // something unexpected. Falls back to "needs_review" (non-blocking) rather
 // than failing the whole onboarding submission — an applicant shouldn't be
 // hard-rejected, and shouldn't be hard-*approved* on a fabricated pass
 // either, just because the AI service happened to be down.
-function serviceUnavailableResult(documentType: KycDocumentType): DocumentCheckResult {
+function uncheckedResult(documentType: KycDocumentType, problem = CHECK_UNAVAILABLE): DocumentCheckResult {
   return {
     status: 'needs_review',
     documentType,
@@ -47,7 +59,7 @@ function serviceUnavailableResult(documentType: KycDocumentType): DocumentCheckR
     expiryDate: null,
     isExpired: null,
     documentDate: null,
-    problems: ['The document check service was unavailable'],
+    problems: [problem],
   };
 }
 
@@ -81,7 +93,7 @@ export async function verifyKycDocument(
     fileBuffer = await readFile(filePath);
   } catch (err) {
     console.error(`[ocrClient] Failed to read uploaded ${documentType} document at ${filePath}:`, err);
-    return serviceUnavailableResult(documentType);
+    return uncheckedResult(documentType);
   }
 
   const form = new FormData();
@@ -94,10 +106,16 @@ export async function verifyKycDocument(
   form.append('image', new Blob([new Uint8Array(fileBuffer)], { type: mimeType }), path.basename(filePath));
 
   try {
-    const res = await fetch(`${env.AI_SERVICE_URL}/ocr/verify-document`, { method: 'POST', body: form });
+    const res = await fetch(`${env.AI_SERVICE_URL}/ocr/verify-document`, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(DOCUMENT_CHECK_TIMEOUT_MS),
+    });
     if (!res.ok) {
       console.error(`[ocrClient] OCR service returned ${res.status} for ${documentType} document`);
-      return serviceUnavailableResult(documentType);
+      return UNAVAILABLE_STATUSES.has(res.status)
+        ? uncheckedResult(documentType)
+        : uncheckedResult(documentType, 'The file couldn’t be opened or read');
     }
     const data = (await res.json()) as VerifyDocumentApiResponse;
     return {
@@ -113,7 +131,16 @@ export async function verifyKycDocument(
     };
   } catch (err) {
     console.error(`[ocrClient] OCR service call failed for ${documentType} document:`, err);
-    return serviceUnavailableResult(documentType);
+    return uncheckedResult(documentType);
+  }
+}
+
+/** Whether the AI service is answering at all. */
+export async function documentServiceIsUp(): Promise<boolean> {
+  try {
+    return (await fetch(`${env.AI_SERVICE_URL}/health`, { signal: AbortSignal.timeout(10_000) })).ok;
+  } catch {
+    return false;
   }
 }
 

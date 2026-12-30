@@ -192,6 +192,7 @@ export interface ResellerApplicantInput extends ApplicantAccountInput {
   idDocHolderName?: string;
   idDocExpiry?: Date;
   idDocVerificationStatus?: DocumentVerificationStatus;
+  documentProblems?: string[];
 }
 
 export async function registerResellerApplicant(input: ResellerApplicantInput) {
@@ -229,6 +230,7 @@ export async function registerResellerApplicant(input: ResellerApplicantInput) {
           idDocHolderName: input.idDocHolderName,
           idDocExpiry: input.idDocExpiry,
           idDocVerificationStatus: input.idDocVerificationStatus,
+          documentProblems: input.documentProblems ?? [],
           slaAcceptedAt: new Date(),
           applicantStatus: 'PENDING_REVIEW',
           referenceId,
@@ -272,6 +274,7 @@ export interface VendorApplicantInput extends ApplicantAccountInput {
   govIdHolderName?: string;
   govIdExpiry?: Date;
   govIdVerificationStatus?: DocumentVerificationStatus;
+  documentProblems?: string[];
 }
 
 export async function registerVendorApplicant(input: VendorApplicantInput) {
@@ -317,6 +320,7 @@ export async function registerVendorApplicant(input: VendorApplicantInput) {
           govIdHolderName: input.govIdHolderName,
           govIdExpiry: input.govIdExpiry,
           govIdVerificationStatus: input.govIdVerificationStatus,
+          documentProblems: input.documentProblems ?? [],
           slaAcceptedAt: new Date(),
           // Fast-track path — still PENDING_REVIEW, but the review target is
           // 12–24 hrs rather than the standard queue (surfaced to the
@@ -377,6 +381,7 @@ export interface DriverApplicantInput extends ApplicantAccountInput {
   registrationHolderName?: string;
   registrationCertExpiry?: Date;
   registrationVerificationStatus?: DocumentVerificationStatus;
+  documentProblems?: string[];
 }
 
 export async function registerDriverApplicant(input: DriverApplicantInput) {
@@ -424,6 +429,7 @@ export async function registerDriverApplicant(input: DriverApplicantInput) {
           registrationHolderName: input.registrationHolderName,
           registrationCertExpiry: input.registrationCertExpiry,
           registrationVerificationStatus: input.registrationVerificationStatus,
+          documentProblems: input.documentProblems ?? [],
           applicantStatus: 'PENDING_REVIEW',
           referenceId,
         },

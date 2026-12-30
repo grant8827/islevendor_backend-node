@@ -209,6 +209,8 @@ model DriverProfile {
   registrationCertExpiry         DateTime?                   @map("registration_cert_expiry") @db.Date
   registrationHolderName         String?                     @map("registration_holder_name")
   registrationVerificationStatus DocumentVerificationStatus? @map("registration_verification_status")
+  // What didn't check out, in plain words (see Warehouse.documentProblems).
+  documentProblems               String[]                    @default([]) @map("document_problems")
 
   slaAcceptedAt   DateTime?       @map("sla_accepted_at") @db.Timestamptz
   applicantStatus ApplicantStatus @default(PENDING_REVIEW) @map("applicant_status")
@@ -548,6 +550,8 @@ model ResellerStore {
   idDocExpiry             DateTime?                   @map("id_doc_expiry") @db.Date
   idDocHolderName         String?                     @map("id_doc_holder_name")
   idDocVerificationStatus DocumentVerificationStatus? @map("id_doc_verification_status")
+  // What didn't check out, in plain words (see Warehouse.documentProblems).
+  documentProblems        String[]                    @default([]) @map("document_problems")
   slaAcceptedAt           DateTime?                   @map("sla_accepted_at") @db.Timestamptz
   // See Warehouse.applicantStatus for why this defaults to APPROVED —
   // same reasoning re: the existing StoreSetupForm quick-setup path.
@@ -682,6 +686,8 @@ model Shop {
   govIdExpiry             DateTime?                   @map("gov_id_expiry") @db.Date
   govIdHolderName         String?                     @map("gov_id_holder_name")
   govIdVerificationStatus DocumentVerificationStatus? @map("gov_id_verification_status")
+  // What didn't check out, in plain words (see Warehouse.documentProblems).
+  documentProblems        String[]                    @default([]) @map("document_problems")
   slaAcceptedAt           DateTime?                   @map("sla_accepted_at") @db.Timestamptz
   // See Warehouse.applicantStatus — same "keep the quick-setup path
   // unaffected" reasoning re: ShopSetupForm. Fast-track review target is

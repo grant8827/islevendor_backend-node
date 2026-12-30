@@ -9,6 +9,7 @@ import { kycUpload } from '../uploads/uploads.routes.js';
 import { trnSchema } from '../../lib/trn.js';
 import { PARISHES, type Parish } from '../../lib/parishes.js';
 import { verifyKycDocument, type DocumentExpectations, type KycDocumentType, type DocumentCheckResult } from '../../lib/ocrClient.js';
+import { DOCUMENT_LABELS, problemsFor } from '../../lib/documentRecheck.js';
 import { recordAuditEvent } from '../../lib/audit.js';
 import { SIGN_UP_VEHICLE_TYPES } from '../../lib/vehicleCapacity.js';
 import {
@@ -73,7 +74,7 @@ function requireFileUrl(files: UploadedFiles, field: string, label: string): str
 // toDocumentVerificationStatus) for the admin reviewing the application in
 // the /pending queue to check against the actual document. A document the
 // OCR service couldn't confidently read at all (`needs_review`) is likewise
-// not rejected — see ocrClient.ts's serviceUnavailableResult doc comment.
+// not rejected — see ocrClient.ts's uncheckedResult doc comment.
 async function verifyRequiredDocument(
   files: UploadedFiles,
   field: string,
@@ -105,11 +106,6 @@ function toDocumentVerificationStatus(
   if (status === 'name_mismatch') return 'NAME_MISMATCH';
   if (status === 'details_mismatch') return 'DETAILS_MISMATCH';
   return 'NEEDS_REVIEW';
-}
-
-/** "TRN card: The TRN doesn't match…" for each problem a check found. */
-function labelledProblems(label: string, result: DocumentCheckResult): string[] {
-  return result.problems.map((p) => `${label}: ${p}`);
 }
 
 const accountSchema = z.object({
@@ -211,9 +207,9 @@ onboardingRouter.post(
         proofOfAddressVerificationStatus: toDocumentVerificationStatus(addressCheck.status),
         proofOfAddressIssuedOn: addressCheck.documentDate ? new Date(addressCheck.documentDate) : undefined,
         documentProblems: [
-          ...labelledProblems('COCJ registration', cocjCheck),
-          ...labelledProblems('TRN card', trnCheck),
-          ...labelledProblems('Proof of address', addressCheck),
+          ...problemsFor(DOCUMENT_LABELS.cocj, cocjCheck.problems),
+          ...problemsFor(DOCUMENT_LABELS.trnCard, trnCheck.problems),
+          ...problemsFor(DOCUMENT_LABELS.proofOfAddress, addressCheck.problems),
         ],
       });
 
@@ -261,6 +257,7 @@ onboardingRouter.post('/reseller', kycUpload.fields([{ name: 'idDoc', maxCount: 
       idDocHolderName: idDocCheck.extractedName ?? undefined,
       idDocExpiry: idDocCheck.expiryDate ? new Date(idDocCheck.expiryDate) : undefined,
       idDocVerificationStatus: toDocumentVerificationStatus(idDocCheck.status),
+      documentProblems: problemsFor(DOCUMENT_LABELS.photoId, idDocCheck.problems),
     });
 
     res.status(201).json({ ...result, status: 'PENDING_REVIEW' });
@@ -304,6 +301,7 @@ onboardingRouter.post('/small-vendor', kycUpload.fields([{ name: 'govId', maxCou
       govIdHolderName: govIdCheck.extractedName ?? undefined,
       govIdExpiry: govIdCheck.expiryDate ? new Date(govIdCheck.expiryDate) : undefined,
       govIdVerificationStatus: toDocumentVerificationStatus(govIdCheck.status),
+      documentProblems: problemsFor(DOCUMENT_LABELS.photoId, govIdCheck.problems),
     });
 
     res.status(201).json({ ...result, status: 'PENDING_REVIEW', reviewEta: '12-24 hrs' });
@@ -368,6 +366,11 @@ onboardingRouter.post(
         registrationHolderName: registrationCheck.extractedName ?? undefined,
         registrationCertExpiry: registrationCheck.expiryDate ? new Date(registrationCheck.expiryDate) : undefined,
         registrationVerificationStatus: toDocumentVerificationStatus(registrationCheck.status),
+        documentProblems: [
+          ...problemsFor(DOCUMENT_LABELS.license, licenseCheck.problems),
+          ...problemsFor(DOCUMENT_LABELS.insurance, insuranceCheck.problems),
+          ...problemsFor(DOCUMENT_LABELS.registration, registrationCheck.problems),
+        ],
       });
 
       res.status(201).json({ ...result, status: 'PENDING_REVIEW' });
@@ -417,6 +420,7 @@ onboardingRouter.get('/pending', requireAuth, requireCurrentAdmin, async (_req, 
           // See driverProfile's select below for why these are surfaced.
           idDocHolderName: true,
           idDocVerificationStatus: true,
+          documentProblems: true,
         },
       }),
       prisma.shop.findMany({
@@ -429,6 +433,7 @@ onboardingRouter.get('/pending', requireAuth, requireCurrentAdmin, async (_req, 
           user: { select: { email: true, fullName: true } },
           govIdHolderName: true,
           govIdVerificationStatus: true,
+          documentProblems: true,
         },
       }),
       prisma.driverProfile.findMany({
@@ -448,6 +453,7 @@ onboardingRouter.get('/pending', requireAuth, requireCurrentAdmin, async (_req, 
           insuranceVerificationStatus: true,
           registrationHolderName: true,
           registrationVerificationStatus: true,
+          documentProblems: true,
         },
       }),
     ]);
