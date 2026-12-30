@@ -57,9 +57,10 @@ app.use(
 
 app.get('/health', (_req, res) => res.json({ status: 'ok', service: 'backend-node' }));
 
-// Legacy local product media. Disabled by default because this directory
-// historically also received KYC files; never enable it until those objects
-// have been classified and migrated out.
+// Product and storefront pictures. Off by default because this folder once
+// received KYC files too: turn it on only for a folder with none left in it
+// (npm run kyc:migrate-legacy moves them out). KYC files now go to
+// PRIVATE_KYC_DIR, which is never served.
 if (env.SERVE_PUBLIC_UPLOADS) {
   app.use(
     '/uploads',
