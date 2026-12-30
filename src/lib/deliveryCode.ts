@@ -12,8 +12,8 @@ import { sendSms } from './sms.js';
 //
 // The code isn't stored. It's worked out from a server secret, the order
 // and a version, so the customer's order page can show it again and the
-// server can check it without keeping it. Resetting it (an admin, after a
-// lock) moves the version on and the old code stops working. Five wrong
+// server can check it without keeping it. Resetting it (the vendor after a
+// lock, or an admin) moves the version on and the old code stops working. Five wrong
 // tries lock it, so it can't be guessed at the door.
 
 export const MAX_CODE_ATTEMPTS = 5;
@@ -70,3 +70,23 @@ export function customerCodeView(order: Pick<Order, 'id' | 'status' | 'deliveryC
     verified: Boolean(order.deliveryCodeVerifiedAt),
   };
 }
+
+/**
+ * Who the driver calls when the code locks: the business that packed the
+ * order (its contact number, else the owner's). They reset the code.
+ */
+export async function vendorContact(order: Pick<Order, 'shopId' | 'warehouseId'>): Promise<{ name: string; phone: string | null }> {
+  if (order.shopId) {
+    const s = await prisma.shop.findUnique({ where: { id: order.shopId }, select: { shopName: true, user: { select: { phoneNumber: true } } } });
+    return { name: s?.shopName ?? 'the vendor', phone: s?.user.phoneNumber || null };
+  }
+  if (order.warehouseId) {
+    const w = await prisma.warehouse.findUnique({ where: { id: order.warehouseId }, select: { name: true, contactPhone: true, user: { select: { phoneNumber: true } } } });
+    return { name: w?.name ?? 'the vendor', phone: w?.contactPhone || w?.user.phoneNumber || null };
+  }
+  return { name: 'the vendor', phone: null };
+}
+
+/** What the driver is told once the code is locked. */
+export const lockedMessage = (v: { name: string; phone: string | null }) =>
+  `Too many wrong codes — the code is locked. Call ${v.name}${v.phone ? ` on ${v.phone}` : ''} to reset it, then ask the customer for the new code. Or report a failed delivery.`;
