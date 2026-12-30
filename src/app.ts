@@ -22,6 +22,7 @@ import { authorizationRouter } from './modules/authorization/authorization.route
 import { orderMessagesRouter } from './modules/messages/orderMessages.routes.js';
 import { deliveryRouter } from './modules/delivery/delivery.routes.js';
 import { uploadsRouter, UPLOADS_DIR } from './modules/uploads/uploads.routes.js';
+import { documentsRouter } from './modules/documents/documents.routes.js';
 import { shopRouter } from './modules/shop/shop.routes.js';
 import { ratingsRouter } from './modules/ratings/ratings.routes.js';
 import { onboardingRouter } from './modules/onboarding/onboarding.routes.js';
@@ -87,6 +88,7 @@ app.use('/api/authorizations', authorizationRouter);
 app.use('/api/delivery-applications', deliveryRouter);
 app.use('/api/messages', orderMessagesRouter);
 app.use('/api/uploads', uploadsRouter);
+app.use('/api/documents', documentsRouter);
 app.use('/api/shop', shopRouter);
 app.use('/api/ratings', ratingsRouter);
 app.use('/api/drivers', driversRouter);

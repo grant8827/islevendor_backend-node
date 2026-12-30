@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { rename, unlink } from 'node:fs/promises';
+import { access, rename, unlink } from 'node:fs/promises';
 import { env } from '../env.js';
 import { prisma } from './prisma.js';
 import { PRIVATE_KYC_DIR, UPLOADS_DIR } from '../modules/uploads/uploads.routes.js';
@@ -119,6 +119,21 @@ export function resolveStoredDocument(reference: string | null): StoredDocument 
   return { absolutePath: path.join(directory, filename), filename, contentType, legacy: directory === UPLOADS_DIR };
 }
 
+/** Whether a stored reference still has its file behind it. */
+export async function isOnDisk(reference: string | null): Promise<boolean> {
+  const stored = resolveStoredDocument(reference);
+  return stored !== null && access(stored.absolutePath).then(() => true, () => false);
+}
+
+/** Removes the file behind a reference, if there is one. */
+export async function deleteStoredFile(reference: string | null): Promise<void> {
+  const stored = resolveStoredDocument(reference);
+  if (!stored) return;
+  await unlink(stored.absolutePath).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== 'ENOENT') throw err;
+  });
+}
+
 // ── Short-lived access links ────────────────────────────────────────────────
 
 // A browser can't attach an Authorization header to an <img> or an embedded
@@ -135,6 +150,8 @@ export interface DocumentLinkClaims {
   type: ApplicantType;
   id: string;
   kind: string;
+  /** A new copy awaiting approval (DocumentRenewal), rather than the one on file. */
+  renewalId?: string;
   actorId: string;
   expiresAt: number;
 }
@@ -170,13 +187,8 @@ export function verifyDocumentLink(token: string): DocumentLinkClaims | null {
 /** Removes a document's file and clears its reference. Returns false if there was nothing on file. */
 export async function deleteDocument(type: ApplicantType, id: string, kind: string, reference: string | null): Promise<boolean> {
   if (!reference) return false;
-  const stored = resolveStoredDocument(reference);
-  if (stored) {
-    // Already gone from disk is fine — the reference still needs clearing.
-    await unlink(stored.absolutePath).catch((err: NodeJS.ErrnoException) => {
-      if (err.code !== 'ENOENT') throw err;
-    });
-  }
+  // Already gone from disk is fine — the reference still needs clearing.
+  await deleteStoredFile(reference);
   await setDocumentReference(type, id, kind, null);
   return true;
 }
